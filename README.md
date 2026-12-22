@@ -84,6 +84,10 @@ The benchmark reports local backend latency on one native fixture.
 
 Verified after the red-team fixes: **288 passed** in the complete suite. This includes 233 policy and OCR tests, 11 UIA backend tests, 15 Win32 backend tests, 9 native engine tests, 18 red-team regression tests, and 2 Tk visual-path tests. The raw stdio smoke test passed separately. Local backend timings are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md), and the evidence record is in [docs/VERIFICATION.md](docs/VERIFICATION.md).
 
+## Issues and pull requests
+
+Issues and pull requests are welcome. We appreciate your interest in improving the project and will try to respond and handle them as quickly as possible.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

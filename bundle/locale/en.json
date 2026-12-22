@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Better computer use",
+    "description": "Adds the mcp__bettercomputeruse__targets, mcp__bettercomputeruse__look, and mcp__bettercomputeruse__act tools for accessibility-first control of Windows desktop windows. targets lists visible standard-user windows as opaque target tokens. look returns a compact accessibility view and, on demand, a masked screenshot or zoom. act performs one semantic or visual action and returns an evidence-backed verdict, with stale-reference handling and loop protection. Foreground and activation are opt-in and require an explicit per-call option or flag. The server adds no per-app consent prompts; normal DSH tool policy governs. Turning the bundle off withdraws all three tools and leaves built-in computer-use tools unchanged. It runs as a local stdio MCP server, so no data leaves the machine through it."
+  }
+}

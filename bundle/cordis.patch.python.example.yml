@@ -1,0 +1,21 @@
+# Portable template (Legacy Python v1.0.0 fallback server).
+# Run `python tools/configure_bundle.py --backend python` from the repository root
+# to write the gitignored bundle/cordis.patch.yml using the archived Python server.
+- insert:
+    - id: mcp-bettercomputeruse
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: bettercomputeruse
+        transport: stdio
+        command: '__REPO_ROOT__/.venv/Scripts/python.exe'
+        args:
+          - '-m'
+          - 'bettercomputeruse.server'
+        cwd: '__REPO_ROOT__'
+        env:
+          PYTHONPATH: '__REPO_ROOT__/legacy/python/src'
+          PYTHONUTF8: '1'
+          PYTHONUNBUFFERED: '1'
+        startupTimeoutMs: 15000
+        toolCallTimeoutMs: 45000
+        failOnStartupError: true

@@ -1,4 +1,13 @@
+# Build artifacts & Blood store cache
+/bcu.exe
+/blood/bcu.exe
+.blood/
+*.pdb
+*.ilk
+
+# Python legacy / tooling environments
 .venv/
+legacy/python/.venv/
 __pycache__/
 .pytest_cache/
 *.pyc
@@ -11,6 +20,8 @@ htmlcov/
 .ruff_cache/
 .mypy_cache/
 *.log
+
+# Machine-local & scratch files
 /bundle/cordis.patch.yml
 /arena/
 /decisions.tsv

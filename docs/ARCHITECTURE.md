@@ -1,61 +1,43 @@
 # Architecture
 
-Better computer use is an independent stdio MCP sidecar for Windows desktop control. An input call can succeed before the UI changes, and a model can repeat a no-op or read focus as progress. The server turns one action into an observation transaction with a bounded verdict and retry memory. The [README](../README.md) lists the tools and commands.
+Better computer use (`v2.0.0-blood`) is a standalone **100% pure Blood** native Windows stdio MCP sidecar (`bcu.exe`) for accessibility-first desktop automation. An input call can succeed before the UI changes, and an agent can repeat a no-op or mistake focus movement for progress. The server turns each action into an observation transaction with a bounded verdict, retry memory, and compact wire representation. The [README](../README.md) lists all tools and commands, and [BLOOD-CONTRACTS.md](BLOOD-CONTRACTS.md) documents exact module interfaces.
 
-## Why a sidecar
+The archived `v1.0.0` Python prototype lives under [legacy/python/](../legacy/python/) (and Git tag `v1.0.0-python`) solely for A/B benchmarks and historical parity checks.
 
-DSH already has computer-use tools. The server runs as a separate MCP process and imports no DSH provider API. Its rules stay testable in an ordinary process and Windows state stays out of DSH.
+## Why a native Blood sidecar
 
-The process boundary is also the state boundary. Target tokens, refs, snapshots, views, and retry memory disappear with the server. The tradeoff is two computer-use tool sets on one desktop. DSH's built-in `cua` tools share neither snapshots nor watchdog, so using both on one window can race. This server is deliberately smaller than a general automation language.
+- **Process & state boundary**: Running as an independent stdio MCP server imports no host provider API. Target tokens, refs, snapshots, views, and watchdog memory stay isolated and testable.
+- **Zero-dependency native speed**: Ahead-of-time compilation via Blood + LLVM removes interpreter startup (~35x faster cold start), cuts working-set RAM ~7.6x, and compiles into a single ~1.3 MB `.exe` linking only standard Windows OS DLLs (`user32`, `gdi32`, `kernel32`, `advapi32`, `dwmapi`, `ole32`, `oleaut32`, `shell32`).
+- **Zero-C COM vtables**: Blood's `@indirect` `extern service` and `std.ffi.Ptr` dispatch Windows UI Automation COM interfaces directly without C, Rust, or Python glue.
 
-DSH tool policy decides which calls the model may make. The server adds no per-app prompts or grant store. Its process filter is a selection aid, not a boundary.
+## Module ownership (`src/`)
 
-## Domain and ownership
+All production and test modules live in `src/` under `namespace bcu`:
 
-`domain.py` holds immutable records that adapters return and policy consumes.
-
-- `Engine` owns target tokens, one current snapshot per target, ref and view numbering, a serialization lock, and a watchdog per target. It coordinates observation, dispatch, polling, and results.
-- `UIAEngine` owns one dedicated COM worker thread and its UI Automation objects. It traverses a cached control view, finds patterns, rechecks control identity, and applies read and dispatch timeouts.
-- `win32.py` owns physical geometry, DPI awareness, window facts, integrity comparison, foreground checks, focus restoration, and real pointer and keyboard input.
-- `capture.py` owns `PrintWindow` pixels, password masking, scaling, zoom crops, PNG encoding, and pixel differences.
-- `policy.py` owns claim validation and evaluation, derived claims, press priority, signatures, deltas, and watchdog rules. It calls no Windows API.
-- `server.py` owns the MCP schemas, JSON, image content, annotations, and stable error text. `ocr.py` is an optional helper that the server never imports.
+- [domain.blood](../src/domain.blood) — Immutable domain records (`Rect`, `WindowInfo`, `UiaNode`, `UiaRead`, `Node`, `RefBinding`, `View`, `RgbImage`, `SomMark`, `LookFilter`, `HarnessError`), text sanitization, UTF-8/UTF-16 codecs, and SHA-256 hex helpers.
+- [ffi_sys.blood](../src/ffi_sys.blood) — Win64 C-ABI `@repr(C)` structs (`WinRect`, `WinPoint`, `Guid`, `WinInput`, `BitmapInfo`, `WinVariant`, `StartupInfoW`, `ProcessInfo`), `extern service` bindings (`WinUser`, `WinGdi`, `WinKernel`, `WinAdvapi`, `WinDwm`, `WinOle`, `WinShell`), and `@indirect` `ComVtbl` dispatch.
+- [uia.blood](../src/uia.blood) — Pure Blood COM UI Automation client (`CUIAutomation8` with `CUIAutomation` fallback). Builds a `TreeScope_Subtree` + `ControlViewCondition` `IUIAutomationCacheRequest` so `ElementFromHandleBuildCache` fetches the accessibility tree in a single cross-process COM IPC call, then walks `GetCachedChildren()` in-process (falling back to `ControlViewWalker` if needed). Dispatches `Invoke`, `Toggle`, `SelectionItem`, `ExpandCollapse`, `Value`, and `Scroll` patterns after re-verifying full control identity.
+- [win32_window.blood](../src/win32_window.blood) — Per-Monitor-V2 DPI awareness, callback-free Z-order window enumeration (`GetTopWindow`/`GetWindow`), DWM cloaking checks, canonical process path & token integrity comparison, foreground activation, secure-desktop detection, and window management (`move`/`resize`/`minimize`/`maximize`/`restore`/`focus`/`close`).
+- [win32_input.blood](../src/win32_input.blood) — Physical-pixel pointer injection (`click` 1/2/3 L/R/M, interpolated `drag`, `scroll` wheel/hwheel, `hover`), pre-activation chord validation & `SendInput` keyboard chords, and batched `KEYEVENTF_UNICODE` typing.
+- [capture.blood](../src/capture.blood) — Zero-copy top-down 32-bit `CreateDIBSection` + `PrintWindow` capture (with `PW_RENDERFULLCONTENT` fallback), opaque `(72, 72, 72)` password masking, tight-loop pixel diff & neighborhood patch staleness check, area downscale, nearest-neighbor zoom crop, Set-of-Mark (`som`) renderer with embedded 5×7 pixel font, and pure Blood deflate + CRC32 PNG encoder.
+- [policy.blood](../src/policy.blood) — Claim normalization (canonical + shorthand `of`/`absent`), tri-valued AND evaluation (incomplete reads yield unknown for negative claims), press pattern priority, derived default claims, SHA-256 semantic state signature (omitting refs & focus), identity-matched node diffs, `filter_nodes`, and `Watchdog` (2-strike block, `ambiguous` baseline poison, `already` non-clearing, A-B-A-B oscillation detection).
+- [extras.blood](../src/extras.blood) — Bounded Unicode clipboard (`get`/`set`/`clear`), detached `CreateProcessW` app launcher with trampoline-aware window discovery, and bounded `cmd.exe` shell execution.
+- [json_wire.blood](../src/json_wire.blood) — Zero-copy `JsonWriter` over `std.bytes.Bytes`, domain wire formatters, and MCP JSON-RPC 2.0 response builders + all 7 tool schemas.
+- [engine.blood](../src/engine.blood) — Stateful transaction engine owning target tokens, snapshots, refs, views, watchdogs, lazy GDI capture skipping, adaptive polling (20 ms -> 50 ms) with 250 ms settle dwell, `batch` orchestration, and `--bench-backend` direct benchmark mode.
+- [main.blood](../src/main.blood) — Stdio JSON-RPC 2.0 server loop (`bcu.main`) plus `--version`, `--selftest`, and `--bench-backend`.
 
 ## Transaction flow
 
-`targets` assigns tokens and `look` builds a snapshot. A successful `act` follows a fixed sequence.
+1. Validate arguments, chords, text, and `expect` claims before touching focus or windows.
+2. Resolve live target (`(hwnd, pid, process_start_time)`), enforce `BCU_ALLOW_PROCESSES` (unset=`*`, empty `""`=deny all, path/basename match), and reject higher/unknown integrity (`ELEVATION_BLOCKED`).
+3. Probe baseline (skipping GDI capture on complete semantic UIA actions and `look(image="never")`).
+4. Resolve ref against baseline binding or map view pixels with geometry & 49×49 neighborhood staleness checks.
+5. Evaluate `already` strictly for idempotent state claims on the acted control.
+6. Check watchdog strike/poison memory, dispatch once (verifying full UIA identity before pattern calls), and poll adaptively until a claim holds for 250 ms (`confirmed`), a change settles for 250 ms (`changed`), the window closes (`closed`), or `wait_ms` expires (`unchanged`/`ambiguous`).
 
-1. Validate arguments before activation, including action shape, text, coordinates, and chords.
-2. Resolve the live target, apply the process filter, reject higher or unknown integrity, and take a fresh baseline.
-3. Resolve a ref against the baseline binding, or a view to physical coordinates. A view also needs unchanged geometry and a nearby pixel check.
-4. Normalize an explicit claim, or derive one for `set` and state-changing `press`. Evaluate `already` only for an idempotent state claim about the control being acted on. Elsewhere it never skips dispatch.
-5. Build an attempt key without refs or view ids, check watchdog memory, and dispatch once.
-6. Probe until the claim holds, a change settles, or the deadline expires. Return the verdict, delta, and evidence, then update retry memory.
+## Security & red-team guarantees
 
-The default budget is 1600 ms with 60 ms polling. `confirmed` requires the claim to hold continuously for 250 ms. Without a proven claim, `changed` requires a baseline difference to stay quiet for 250 ms. `ambiguous` covers unknown claims, unsettled changes, timeouts, and uncertain dispatch. Claim lists use three-valued AND: one false claim wins, otherwise an unknown claim makes the result unknown. Negative existence claims need a complete read. A verdict covers this short window, not the user's goal.
-
-## References, views, and recovery
-
-Refs such as `e7` are local to a target. A binding records runtime id, role, automation id, name, and enabled state. A new snapshot may retain the ref. Dispatch re-observes and resolves it against the new baseline. Before invoking a UIA pattern, the worker matches the full recorded identity again on a fresh read; a mismatch makes no handler call. A stale refusal returns the baseline as `fresh`.
-
-Views such as `v2` are output images, not window handles. A full-window view records its source rectangle, original and shown sizes, and snapshot. A zoom adds a native crop and integer scale. Mapping converts returned and physical screen pixels. A click checks the old geometry, capture, and a 49 by 49 pixel neighborhood around the target against the new baseline. Changed pixels above the threshold return `VIEW_STALE`.
-
-Watchdog keys include target process, action, stable subject, and arguments. Press and set subjects use control runtime id and role. Two unchanged results from one baseline block the next identical attempt before input. `changed` and `confirmed` clear that attempt's memory. `already`, `closed`, and `look` clear nothing. `ambiguous` poisons the attempt and baseline until the state changes. Four stable states alternating A, B, A, B set `oscillating`; the flag alone refuses nothing.
-
-## Pixels, coordinates, and trust
-
-Coordinates are physical screen pixels with per-monitor DPI awareness. Virtual-screen origins may be negative, so mapping and masks clip against the window origin.
-
-Capture uses `PrintWindow` on the target, trying the full-content flag when needed. It rejects minimized windows, failed calls, size mismatches, uniform blank images, and geometry that changes during capture. Password rectangles reported by UIA are painted opaque gray with a four pixel margin on a copy before downscale, comparison, hashing, or return. Automatic images require a complete read. An incomplete read suppresses them. `image:"always"` may release one with a privacy warning because the server cannot rule out an unreported secret field.
-
-A normal accessibility tree uses semantic evidence for UIA pattern actions. Its signature covers the title, each returned node's runtime id, role, text, raw non-secret value, enabled state, password flag, states, rectangle, and same-process peer-window facts. It omits refs and focus. Focus movement and pixel-only caret or title-bar chrome do not reset strikes. Pixels affect verdicts for pointer actions (`click`, `drag`, and a patternless `press`) and when the baseline read is incomplete or has no actionable nodes. A channel delta above 24 with at least 64 changed pixels counts as change. This keeps caret noise out of pattern verdicts while letting pointer drawing on an accessible canvas such as Paint report `changed`. Drag interpolates a bounded, configurable path and releases its button in `finally`; a slower duration helps apps that ignore rapid pointer motion.
-
-Captures can be stale, obscured, or animated; UIA coverage depends on the provider. Treat both channels as observations, not instructions.
-
-## Red-team limits and tradeoffs
-
-Red-team fixes made choices more conservative. Incomplete reads suppress automatic images, and forced images warn. Claim confirmation needs a dwell period. Negative claims cannot resolve from partial trees. Key chords are checked before activation, and shell-switching chords are rejected. Stale identities refuse dispatch. Bounded UIA waits return an incomplete read or uncertain dispatch, which poisons retry. Slow providers can produce `ambiguous` verdicts.
-
-Password masking covers only fields Windows flags and the UIA read returns. It cannot protect unflagged secrets or text revealed elsewhere, so `image:"always"` is a deliberate exposure decision. The server holds no desktop lock. Focus can change between a foreground check and input, `OBSCURED` is a point-in-time check, and background UIA patterns are best effort. Pointer and keyboard routes require foreground.
-
-`BCU_ALLOW_PROCESSES` filters executable basenames and is not a boundary. A rename defeats it, and unset, empty, or `*` admits all standard-user windows. Higher or unknown integrity windows are blocked, but the server never elevates or sandboxes other apps. It has no clipboard, scroll, hover, launch, or file operation. OCR is an optional helper whose output is never verification evidence.
+- Incomplete UIA reads fail closed for automatic screenshots (`image_suppressed`) and warn on explicit `image:"always"` (`privacy_warning`).
+- Password fields are unreadable/unwritable (`PASSWORD_FIELD`) and masked opaque gray with a 4 px margin before scaling, diffing, or encoding.
+- Shell-switching and dangerous chords (`Win`, `Alt+Tab`, `Ctrl+Alt+Del`, `Ctrl/Alt+Esc`, `Alt+F4`) are refused before activation; `launch` detaches child processes from MCP stdio pipes.
+- UI text, titles, images, clipboard contents, and shell outputs are explicitly labeled untrusted data.

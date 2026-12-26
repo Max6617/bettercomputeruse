@@ -1,0 +1,355 @@
+/// Shared Win32 and COM C-ABI structures and `extern service` bindings (100% pure Blood).
+namespace bcu
+
+// ============================================================================
+// Win32 / COM C-ABI structs (x86_64-pc-windows-msvc)
+// ============================================================================
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct WinRect {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct WinPoint {
+    pub x: i32
+    pub y: i32
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct Guid {
+    pub data1: u32
+    pub data2: u16
+    pub data3: u16
+    pub data4: [u8; 8]
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct WinFileTime {
+    pub lo: u32
+    pub hi: u32
+}
+
+/// Win64 `INPUT` struct (40 bytes, 8-byte aligned).
+/// Layout: type (u32) + pad (u32) + union (32 bytes).
+/// For MOUSEINPUT: dx (i32), dy (i32), mouseData (u32), dwFlags (u32), time (u32), pad (u32), dwExtraInfo (u64).
+/// For KEYBDINPUT: wVk (u16), wScan (u16), dwFlags (u32), time (u32), pad (u32), dwExtraInfo (u64), tail (u64).
+@derive(Copy, Eq)
+@repr(C)
+pub struct WinInput {
+    pub kind: u32
+    pub pad0: u32
+    pub d0: u32
+    pub d1: u32
+    pub d2: u32
+    pub d3: u32
+    pub d4: u32
+    pub d5: u32
+    pub extra: u64
+}
+
+pub fn WinInput.mouse(dx: i32, dy: i32, mouse_data: u32, flags: u32) -> WinInput {
+    WinInput {
+        kind: 0u32,
+        pad0: 0u32,
+        d0: dx.to_u32(),
+        d1: dy.to_u32(),
+        d2: mouse_data,
+        d3: flags,
+        d4: 0u32,
+        d5: 0u32,
+        extra: 0u64,
+    }
+}
+
+pub fn WinInput.keybd(vk: u16, scan: u16, flags: u32) -> WinInput {
+    let packed = vk.to_u32() | (scan.to_u32() << 16u32)
+    WinInput {
+        kind: 1u32,
+        pad0: 0u32,
+        d0: packed,
+        d1: flags,
+        d2: 0u32,
+        d3: 0u32,
+        d4: 0u32,
+        d5: 0u32,
+        extra: 0u64,
+    }
+}
+
+/// Win32 `BITMAPINFOHEADER` (40 bytes) + 1 RGBQUAD slot (44 bytes).
+@derive(Copy, Eq)
+@repr(C)
+pub struct BitmapInfo {
+    pub bi_size: u32
+    pub bi_width: i32
+    pub bi_height: i32
+    pub bi_planes: u16
+    pub bi_bit_count: u16
+    pub bi_compression: u32
+    pub bi_size_image: u32
+    pub bi_x_pels: i32
+    pub bi_y_pels: i32
+    pub bi_clr_used: u32
+    pub bi_clr_important: u32
+    pub rgb_quad: u32
+}
+
+/// Win64 `VARIANT` (24 bytes, 8-byte aligned).
+@derive(Copy, Eq)
+@repr(C)
+pub struct WinVariant {
+    pub vt: u16
+    pub r1: u16
+    pub r2: u16
+    pub r3: u16
+    pub val0: u64
+    pub val1: u64
+}
+
+pub fn WinVariant.empty() -> WinVariant {
+    WinVariant { vt: 0u16, r1: 0u16, r2: 0u16, r3: 0u16, val0: 0u64, val1: 0u64 }
+}
+
+/// Win64 `STARTUPINFOW` (104 bytes).
+@derive(Copy, Eq)
+@repr(C)
+pub struct StartupInfoW {
+    pub cb: u32
+    pub pad0: u32
+    pub reserved: u64
+    pub desktop: u64
+    pub title: u64
+    pub x: u32
+    pub y: u32
+    pub x_size: u32
+    pub y_size: u32
+    pub x_count_chars: u32
+    pub y_count_chars: u32
+    pub fill_attribute: u32
+    pub flags: u32
+    pub show_window: u16
+    pub cb_reserved2: u16
+    pub pad1: u32
+    pub lp_reserved2: u64
+    pub std_input: u64
+    pub std_output: u64
+    pub std_error: u64
+}
+
+pub fn StartupInfoW.empty() -> StartupInfoW {
+    StartupInfoW {
+        cb: 104u32,
+        pad0: 0u32,
+        reserved: 0u64,
+        desktop: 0u64,
+        title: 0u64,
+        x: 0u32,
+        y: 0u32,
+        x_size: 0u32,
+        y_size: 0u32,
+        x_count_chars: 0u32,
+        y_count_chars: 0u32,
+        fill_attribute: 0u32,
+        flags: 0u32,
+        show_window: 0u16,
+        cb_reserved2: 0u16,
+        pad1: 0u32,
+        lp_reserved2: 0u64,
+        std_input: 0u64,
+        std_output: 0u64,
+        std_error: 0u64,
+    }
+}
+
+/// Win64 `PROCESS_INFORMATION` (24 bytes).
+@derive(Copy, Eq)
+@repr(C)
+pub struct ProcessInfo {
+    pub process: u64
+    pub thread: u64
+    pub process_id: u32
+    pub thread_id: u32
+}
+
+pub fn ProcessInfo.empty() -> ProcessInfo {
+    ProcessInfo { process: 0u64, thread: 0u64, process_id: 0u32, thread_id: 0u32 }
+}
+
+// ============================================================================
+// Win32 / COM `extern service` bindings
+// ============================================================================
+
+@target(os: "windows")
+pub shareable extern service WinUser {
+    fn set_process_dpi_awareness_context(ctx: i64) -> i32 = "SetProcessDpiAwarenessContext";
+    fn get_thread_dpi_awareness_context() -> u64 = "GetThreadDpiAwarenessContext";
+    fn are_dpi_awareness_contexts_equal(a: u64, b: i64) -> i32 = "AreDpiAwarenessContextsEqual";
+    fn get_top_window(hwnd: u64) -> u64 = "GetTopWindow";
+    fn get_window(hwnd: u64, cmd: u32) -> u64 = "GetWindow";
+    fn is_window(hwnd: u64) -> i32 = "IsWindow";
+    fn is_window_visible(hwnd: u64) -> i32 = "IsWindowVisible";
+    fn is_iconic(hwnd: u64) -> i32 = "IsIconic";
+    fn is_zoomed(hwnd: u64) -> i32 = "IsZoomed";
+    fn get_window_text_length_w(hwnd: u64) -> i32 = "GetWindowTextLengthW";
+    fn get_window_text_w(hwnd: u64, @ptr mut buf: [u16], max_count: i32) -> i32 = "GetWindowTextW";
+    fn get_window_rect(hwnd: u64, mut rect: WinRect) -> i32 = "GetWindowRect";
+    fn get_client_rect(hwnd: u64, mut rect: WinRect) -> i32 = "GetClientRect";
+    fn get_window_thread_process_id(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId";
+    fn get_foreground_window() -> u64 = "GetForegroundWindow";
+    fn get_ancestor(hwnd: u64, flags: u32) -> u64 = "GetAncestor";
+    // On Win64, POINT (8 bytes) is passed by value in a single 64-bit register.
+    fn window_from_point(move pt: WinPoint) -> u64 = "WindowFromPoint";
+    fn show_window(hwnd: u64, cmd: i32) -> i32 = "ShowWindow";
+    fn set_window_pos(hwnd: u64, after: i64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 = "SetWindowPos";
+    fn post_message_w(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i32 = "PostMessageW";
+    fn send_message_w(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64 = "SendMessageW";
+    fn attach_thread_input(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32 = "AttachThreadInput";
+    fn bring_window_to_top(hwnd: u64) -> i32 = "BringWindowToTop";
+    fn set_foreground_window(hwnd: u64) -> i32 = "SetForegroundWindow";
+    fn set_cursor_pos(x: i32, y: i32) -> i32 = "SetCursorPos";
+    fn get_cursor_pos(mut pt: WinPoint) -> i32 = "GetCursorPos";
+    fn get_system_metrics(index: i32) -> i32 = "GetSystemMetrics";
+    fn map_virtual_key_w(code: u32, map_type: u32) -> u32 = "MapVirtualKeyW";
+    fn vk_key_scan_w(ch: u16) -> i16 = "VkKeyScanW";
+    fn get_async_key_state(vk: i32) -> i16 = "GetAsyncKeyState";
+    fn open_input_desktop(flags: u32, inherit: i32, access: u32) -> u64 = "OpenInputDesktop";
+    fn close_desktop(desk: u64) -> i32 = "CloseDesktop";
+    fn get_user_object_info_w(obj: u64, idx: i32, @ptr mut buf: [u16], len: u32, mut needed: u32) -> i32 = "GetUserObjectInformationW";
+    fn send_input(count: u32, @ptr inputs: [WinInput], cb_size: i32) -> u32 = "SendInput";
+    fn print_window(hwnd: u64, hdc: u64, flags: u32) -> i32 = "PrintWindow";
+    fn get_dc(hwnd: u64) -> u64 = "GetDC";
+    fn release_dc(hwnd: u64, hdc: u64) -> i32 = "ReleaseDC";
+    fn open_clipboard(hwnd: u64) -> i32 = "OpenClipboard";
+    fn close_clipboard() -> i32 = "CloseClipboard";
+    fn empty_clipboard() -> i32 = "EmptyClipboard";
+    fn get_clipboard_data(fmt: u32) -> u64 = "GetClipboardData";
+    fn set_clipboard_data(fmt: u32, hmem: u64) -> u64 = "SetClipboardData";
+    fn is_clipboard_format_available(fmt: u32) -> i32 = "IsClipboardFormatAvailable";
+}
+
+@target(os: "windows")
+pub shareable extern service WinGdi {
+    fn create_compatible_dc(hdc: u64) -> u64 = "CreateCompatibleDC";
+    fn delete_dc(hdc: u64) -> i32 = "DeleteDC";
+    fn create_dib_section(hdc: u64, bmi: BitmapInfo, usage: u32, mut bits: u64, section: u64, offset: u32) -> u64 = "CreateDIBSection";
+    fn select_object(hdc: u64, obj: u64) -> u64 = "SelectObject";
+    fn delete_object(obj: u64) -> i32 = "DeleteObject";
+}
+
+@target(os: "windows")
+pub shareable extern service WinKernel {
+    fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    fn get_current_thread_id() -> u32 = "GetCurrentThreadId";
+    fn get_current_process() -> u64 = "GetCurrentProcess";
+    fn get_current_process_id() -> u32 = "GetCurrentProcessId";
+    fn get_last_error() -> u32 = "GetLastError";
+    fn set_last_error(code: u32) = "SetLastError";
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn query_full_process_image_name_w(proc: u64, flags: u32, @ptr mut buf: [u16], mut size: u32) -> i32 = "QueryFullProcessImageNameW";
+    fn get_process_times(proc: u64, mut creation: WinFileTime, mut exit_t: WinFileTime, mut kernel_t: WinFileTime, mut user_t: WinFileTime) -> i32 = "GetProcessTimes";
+    fn global_alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc";
+    fn global_lock(hmem: u64) -> u64 = "GlobalLock";
+    fn global_unlock(hmem: u64) -> i32 = "GlobalUnlock";
+    fn global_size(hmem: u64) -> u64 = "GlobalSize";
+    fn global_free(hmem: u64) -> u64 = "GlobalFree";
+    fn create_process_w(
+        @ptr app_name: Option<[u16]>,
+        @ptr mut cmd_line: [u16],
+        proc_attrs: u64,
+        thread_attrs: u64,
+        inherit_handles: i32,
+        creation_flags: u32,
+        env: u64,
+        @ptr cwd: Option<[u16]>,
+        mut startup: StartupInfoW,
+        mut proc_info: ProcessInfo,
+    ) -> i32 = "CreateProcessW";
+    fn wait_for_input_idle(proc: u64, ms: u32) -> u32 = "WaitForInputIdle";
+    fn sleep_ms(ms: u32) = "Sleep";
+}
+
+@target(os: "windows")
+pub shareable extern service WinAdvapi {
+    fn open_process_token(proc: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken";
+    fn get_token_information(token: u64, info_class: i32, @ptr mut buf: Option<[u8]>, len: u32, mut ret_len: u32) -> i32 = "GetTokenInformation";
+    fn get_sid_sub_authority_count(sid: u64) -> u64 = "GetSidSubAuthorityCount";
+    fn get_sid_sub_authority(sid: u64, index: u32) -> u64 = "GetSidSubAuthority";
+}
+
+@target(os: "windows")
+pub shareable extern service WinDwm {
+    fn dwm_get_window_attribute(hwnd: u64, attr: u32, mut out_val: u32, cb_attr: u32) -> i32 = "DwmGetWindowAttribute";
+}
+
+@target(os: "windows")
+pub shareable extern service WinOle {
+    fn co_initialize_ex(reserved: u64, coinit: u32) -> i32 = "CoInitializeEx";
+    fn co_uninitialize() = "CoUninitialize";
+    fn co_create_instance(clsid: Guid, outer: u64, clsctx: u32, iid: Guid, mut out_ptr: u64) -> i32 = "CoCreateInstance";
+    fn sys_alloc_string_len(@ptr chars: [u16], len: u32) -> u64 = "SysAllocStringLen";
+    fn sys_free_string(bstr: u64) = "SysFreeString";
+    fn sys_string_len(bstr: u64) -> u32 = "SysStringLen";
+    fn safe_array_get_lbound(psa: u64, dim: u32, mut lbound: i32) -> i32 = "SafeArrayGetLBound";
+    fn safe_array_get_ubound(psa: u64, dim: u32, mut ubound: i32) -> i32 = "SafeArrayGetUBound";
+    fn safe_array_access_data(psa: u64, mut data_ptr: u64) -> i32 = "SafeArrayAccessData";
+    fn safe_array_unaccess_data(psa: u64) -> i32 = "SafeArrayUnaccessData";
+    fn safe_array_destroy(psa: u64) -> i32 = "SafeArrayDestroy";
+    fn variant_clear(mut v: WinVariant) -> i32 = "VariantClear";
+}
+
+@target(os: "windows")
+pub shareable extern service WinShell {
+    fn shell_execute_w(
+        hwnd: u64,
+        @ptr op: Option<[u16]>,
+        @ptr file: [u16],
+        @ptr params: Option<[u16]>,
+        @ptr dir: Option<[u16]>,
+        show_cmd: i32,
+    ) -> u64 = "ShellExecuteW";
+}
+
+/// Indirect COM vtable call service (pure Blood, zero C glue).
+pub shareable extern service ComVtbl {
+    @indirect pub fn release(fp: u64, this: u64) -> u32;
+    @indirect pub fn hr_0(fp: u64, this: u64) -> i32;
+    @indirect pub fn hr_1_i32(fp: u64, this: u64, a: i32) -> i32;
+    @indirect pub fn hr_1_u64(fp: u64, this: u64, a: u64) -> i32;
+    @indirect pub fn hr_2_i32(fp: u64, this: u64, a: i32, b: i32) -> i32;
+    @indirect pub fn hr_out_u64(fp: u64, this: u64, mut out_val: u64) -> i32;
+    @indirect pub fn hr_out_i32(fp: u64, this: u64, mut out_val: i32) -> i32;
+    @indirect pub fn hr_out_rect(fp: u64, this: u64, mut out_rect: WinRect) -> i32;
+    @indirect pub fn hr_i32_out_u64(fp: u64, this: u64, idx: i32, mut out_val: u64) -> i32;
+    @indirect pub fn hr_i32_out_var(fp: u64, this: u64, prop_id: i32, mut out_var: WinVariant) -> i32;
+    @indirect pub fn hr_u64_out_u64(fp: u64, this: u64, a: u64, mut out_val: u64) -> i32;
+    @indirect pub fn hr_u64_u64_out_u64(fp: u64, this: u64, a: u64, b: u64, mut out_val: u64) -> i32;
+    @indirect pub fn hr_i32_guid_out_u64(fp: u64, this: u64, pattern_id: i32, iid: Guid, mut out_val: u64) -> i32;
+}
+
+/// Bundle of all Windows FFI services for clean `needs` / `provide`.
+pub bundle WinAll = { WinUser, WinGdi, WinKernel, WinAdvapi, WinDwm, WinOle, WinShell, ComVtbl }
+
+/// Read vtable slot `slot` from a live COM interface pointer.
+pub fn com_vtable_slot(obj: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    if obj == 0 { return 0 }
+    let table = std.ffi.Ptr.from_raw<u64>(obj).read()
+    if table == 0 { return 0 }
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+/// Safely call `IUnknown::Release` (slot 2) on a non-null COM object pointer.
+pub fn com_release(obj: u64) needs { std.Unsafe, ComVtbl } {
+    if obj == 0 { return }
+    let fp = com_vtable_slot(obj, 2)
+    if fp != 0 {
+        let _ = ComVtbl.release(fp, obj)
+    }
+}

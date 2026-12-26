@@ -1,0 +1,353 @@
+/// Unit tests for `blood/src/win32_input.blood` (chord parsing, forbidden chords, text validation, axis normalization, parameter validation).
+namespace bcu
+
+priv fn assert_bad_args_chord_str(raw: str) {
+    let res = try parse_chord_string(raw)
+    assert res.is_err()
+    if res is .Err(e) {
+        assert e.code == "BAD_ARGS"
+    }
+}
+
+priv fn assert_bad_args_keys(raw: str) {
+    let parsed = try parse_chord_string(raw)
+    if parsed is .Err(e) {
+        assert e.code == "BAD_ARGS"
+        return
+    }
+    if parsed is .Ok(toks) {
+        let res = try validate_keys(toks)
+        assert res.is_err()
+        if res is .Err(e) {
+            assert e.code == "BAD_ARGS"
+        }
+    }
+}
+
+priv fn assert_forbidden_chord(raw: str) {
+    let toks = parse_chord_string(raw) ?? []
+    assert !toks.is_empty()
+    let res = try validate_keys(toks)
+    assert res.is_err()
+    if res is .Err(e) {
+        assert e.code == "BAD_ARGS"
+        assert e.message.contains("not allowed")
+    }
+}
+
+priv fn assert_bad_text(text: str) {
+    let res = try validate_text(text)
+    assert res.is_err()
+    if res is .Err(e) {
+        assert e.code == "BAD_ARGS"
+    }
+}
+
+test "win32_input: parse_chord_string handles normal chords, whitespace, and trailing ++" {
+    let a = parse_chord_string("ctrl+s")?
+    assert a.len() == 2
+    assert a[0] == "ctrl"
+    assert a[1] == "s"
+
+    let b = parse_chord_string("  ctrl + shift + z  ")?
+    assert b.len() == 3
+    assert b[0] == "ctrl"
+    assert b[1] == "shift"
+    assert b[2] == "z"
+
+    let c = parse_chord_string("ctrl++")?
+    assert c.len() == 2
+    assert c[0] == "ctrl"
+    assert c[1] == "+"
+
+    let d = parse_chord_string("ctrl+shift++")?
+    assert d.len() == 3
+    assert d[0] == "ctrl"
+    assert d[1] == "shift"
+    assert d[2] == "+"
+
+    let e = parse_chord_string("ENTER")?
+    assert e.len() == 1
+    assert e[0] == "ENTER"
+
+    assert_bad_args_chord_str("")
+    assert_bad_args_chord_str("   ")
+    assert_bad_args_chord_str("+")
+    assert_bad_args_chord_str("++")
+    assert_bad_args_chord_str("ctrl+")
+    assert_bad_args_chord_str("+a")
+    assert_bad_args_chord_str("a++b")
+}
+
+test "win32_input: validate_keys accepts letters, digits, named keys, function keys, and punctuation" {
+    let valid: Vec<str> = [
+        "ctrl+s",
+        "control+shift+z",
+        "ENTER",
+        "return",
+        "esc",
+        "escape",
+        "tab",
+        "shift+tab",
+        "space",
+        "delete",
+        "del",
+        "backspace",
+        "back",
+        "left",
+        "up",
+        "right",
+        "down",
+        "home",
+        "end",
+        "pageup",
+        "pgup",
+        "pagedown",
+        "pgdn",
+        "insert",
+        "ins",
+        "f1",
+        "f4",
+        "f12",
+        "ctrl+f5",
+        "0",
+        "9",
+        "a",
+        "Z",
+        "plus",
+        "minus",
+        "comma",
+        "period",
+        "dot",
+        "slash",
+        "backslash",
+        "semicolon",
+        "equals",
+        "backtick",
+        "grave",
+        "bracketleft",
+        "bracketright",
+        "quote",
+        "ctrl++",
+        "?",
+    ]
+    for i in 0..valid.len() {
+        let toks = parse_chord_string(valid[i])?
+        validate_keys(toks)?
+    }
+
+    // Verify exact parsed VKs for key categories.
+    let p_ctrl_s = input_parse_chord_pure(parse_chord_string("ctrl+s")?)?
+    assert p_ctrl_s.has_ctrl && !p_ctrl_s.has_alt && !p_ctrl_s.has_shift
+    assert p_ctrl_s.target == InputKeyTarget.FixedVk(0x53u16)
+
+    let p_enter = input_parse_chord_pure(parse_chord_string("ENTER")?)?
+    assert !p_enter.has_ctrl && !p_enter.has_alt && !p_enter.has_shift
+    assert p_enter.target == InputKeyTarget.FixedVk(0x0Du16)
+
+    let p_f1 = input_parse_chord_pure(parse_chord_string("f1")?)?
+    assert p_f1.target == InputKeyTarget.FixedVk(0x70u16)
+
+    let p_f12 = input_parse_chord_pure(parse_chord_string("f12")?)?
+    assert p_f12.target == InputKeyTarget.FixedVk(0x7Bu16)
+
+    let p_plus = input_parse_chord_pure(parse_chord_string("ctrl++")?)?
+    assert p_plus.has_ctrl
+    assert p_plus.target == InputKeyTarget.ScanChar('+')
+}
+
+test "win32_input: forbidden chords and OS keys are rejected with BAD_ARGS" {
+    assert_forbidden_chord("win+r")
+    assert_forbidden_chord("windows+e")
+    assert_forbidden_chord("ctrl+win+r")
+    assert_forbidden_chord("super+l")
+    assert_forbidden_chord("meta+x")
+    assert_forbidden_chord("cmd+c")
+    assert_forbidden_chord("command+v")
+    assert_forbidden_chord("os+a")
+    assert_forbidden_chord("lwin+d")
+    assert_forbidden_chord("rwin+d")
+    assert_forbidden_chord("leftwin+r")
+    assert_forbidden_chord("rightwin+r")
+    assert_forbidden_chord("winleft+r")
+    assert_forbidden_chord("winright+r")
+    assert_forbidden_chord("windowskey+r")
+    assert_forbidden_chord("WinKey+r")
+
+    assert_forbidden_chord("ctrl+alt+del")
+    assert_forbidden_chord("ctrl+alt+delete")
+    assert_forbidden_chord("CONTROL+ALT+DELETE")
+    assert_forbidden_chord("alt+tab")
+    assert_forbidden_chord("ctrl+alt+tab")
+    assert_forbidden_chord("alt+shift+tab")
+    assert_forbidden_chord("ctrl+esc")
+    assert_forbidden_chord("ctrl+shift+esc")
+    assert_forbidden_chord("alt+esc")
+    assert_forbidden_chord("ctrl+alt+escape")
+    assert_forbidden_chord("alt+f4")
+    assert_forbidden_chord("ALT+F4")
+    assert_forbidden_chord("ctrl+alt+f4")
+}
+
+test "win32_input: invalid key chords and unsupported tokens are rejected" {
+    let empty_list: Vec<str> = []
+    let r_empty = try validate_keys(empty_list)
+    assert r_empty.is_err()
+
+    let blank_list: Vec<str> = ["ctrl", "  "]
+    let r_blank = try validate_keys(blank_list)
+    assert r_blank.is_err()
+
+    assert_bad_args_keys("a+b")
+    assert_bad_args_keys("ctrl")
+    assert_bad_args_keys("ctrl+shift")
+    assert_bad_args_keys("nonsense")
+    assert_bad_args_keys("f0")
+    assert_bad_args_keys("f13")
+
+    // Control characters and non-BMP chars are rejected as key tokens.
+    let ctrl_char: Vec<str> = ["\x01"]
+    assert (try validate_keys(ctrl_char)).is_err()
+    let emoji_key: Vec<str> = ["🚀"]
+    assert (try validate_keys(emoji_key)).is_err()
+}
+
+test "win32_input: validate_text normalizes CRLF, enforces UTF-16 limit, and rejects control chars" {
+    validate_text("")?
+    validate_text("Hello, World!")?
+    validate_text("line1\r\nline2\nline3")?
+    validate_text("héllo 😀 wörld 日本語")?
+
+    // Verify UTF-16 encoding including surrogate pair and CRLF -> LF conversion.
+    let units = input_text_code_units("A😀\r\nB")?
+    // 'A' (1) + '😀' (2: 0xD83D, 0xDE00) + '\n' (1: 0x000A) + 'B' (1) = 5 code units
+    assert units.len() == 5
+    assert units[0] == 0x0041u16
+    assert units[1] == 0xD83Du16
+    assert units[2] == 0xDE00u16
+    assert units[3] == 0x000Au16
+    assert units[4] == 0x0042u16
+
+    // Exact 4000 ASCII limit passes; 4001 fails.
+    let buf4000 = std.bytes.Bytes.with_capacity(4000)
+    for _i in 0..4000u64 {
+        buf4000.push_byte('a')
+    }
+    let s4000 = buf4000.to_str()?
+    validate_text(s4000)?
+    let s4001 = "${s4000}a"
+    assert_bad_text(s4001)
+
+    // Non-BMP emoji counts as 2 UTF-16 code units: 2000 emoji = 4000 units (ok), 2001 = 4002 (fail).
+    let ebuf = std.bytes.Bytes.with_capacity(8004)
+    for _i in 0..2000u64 {
+        ebuf.push_str("😀")
+    }
+    let e2000 = ebuf.to_str()?
+    validate_text(e2000)?
+    let e2001 = "${e2000}😀"
+    assert_bad_text(e2001)
+
+    // Reject control characters: NUL, TAB, bare CR, ESC, DEL, and C1 (U+0080..U+009F).
+    assert_bad_text("bad\x00text")
+    assert_bad_text("bad\ttext")
+    assert_bad_text("bad\rtext")
+    assert_bad_text("bad\x1btext")
+    assert_bad_text("bad\x7ftext")
+    assert_bad_text("bad\u{0080}text")
+    assert_bad_text("bad\u{009F}text")
+}
+
+test "win32_input: virtual axis normalization and virtual desktop bounds" {
+    assert input_normalize_axis(0, 0) == 0
+    assert input_normalize_axis(0, 1) == 0
+    assert input_normalize_axis(5, 1) == 0
+    assert input_normalize_axis(0, 2) == 0
+    assert input_normalize_axis(1, 2) == 65535
+    assert input_normalize_axis(0, 1920) == 0
+    assert input_normalize_axis(1919, 1920) == 65535
+    assert input_normalize_axis(960, 1920) == 32785
+    assert input_normalize_axis(0, 3840) == 0
+    assert input_normalize_axis(3839, 3840) == 65535
+
+    // Primary monitor [0..1920, 0..1080)
+    assert input_point_in_bounds(0, 0, 0, 0, 1920, 1080)
+    assert input_point_in_bounds(1919, 1079, 0, 0, 1920, 1080)
+    assert !input_point_in_bounds(-1, 0, 0, 0, 1920, 1080)
+    assert !input_point_in_bounds(1920, 0, 0, 0, 1920, 1080)
+    assert !input_point_in_bounds(0, 1080, 0, 0, 1920, 1080)
+
+    // Multi-monitor virtual desktop with negative left/top origin [-1920..1920, -200..1080)
+    assert input_point_in_bounds(-1920, -200, -1920, -200, 3840, 1280)
+    assert input_point_in_bounds(1919, 1079, -1920, -200, 3840, 1280)
+    assert !input_point_in_bounds(-1921, 0, -1920, -200, 3840, 1280)
+    assert !input_point_in_bounds(1920, 0, -1920, -200, 3840, 1280)
+}
+
+test "win32_input: click, drag, and scroll parameter validation" {
+    // Click buttons (left, right, middle) and clicks (1, 2, 3)
+    let (ld, lu) = input_validate_click_params("left", 1)?
+    assert ld == INPUT_MOUSEEVENTF_LEFTDOWN && lu == INPUT_MOUSEEVENTF_LEFTUP
+    let (rd, ru) = input_validate_click_params("RIGHT", 2)?
+    assert rd == INPUT_MOUSEEVENTF_RIGHTDOWN && ru == INPUT_MOUSEEVENTF_RIGHTUP
+    let (md, mu) = input_validate_click_params("middle", 3)?
+    assert md == INPUT_MOUSEEVENTF_MIDDLEDOWN && mu == INPUT_MOUSEEVENTF_MIDDLEUP
+
+    assert (try input_validate_click_params("LEFT ", 1)).is_err()
+    assert (try input_validate_click_params("x1", 1)).is_err()
+    assert (try input_validate_click_params("left", 0)).is_err()
+    assert (try input_validate_click_params("left", 4)).is_err()
+
+    // Drag validation: 40 <= duration_ms <= 3000, 2 <= steps <= 100
+    let _ = input_validate_drag_params("left", 40, 2)?
+    let _ = input_validate_drag_params("middle", 3000, 100)?
+    assert (try input_validate_drag_params("left", 39, 10)).is_err()
+    assert (try input_validate_drag_params("left", 3001, 10)).is_err()
+    assert (try input_validate_drag_params("left", 200, 1)).is_err()
+    assert (try input_validate_drag_params("left", 200, 101)).is_err()
+    assert (try input_validate_drag_params("bogus", 200, 10)).is_err()
+
+    // Scroll validation: up/down/left/right and amount in 1..=50
+    let (uf, ud) = input_scroll_params("up", 3)?
+    assert uf == INPUT_MOUSEEVENTF_WHEEL && ud == 360
+    let (df, dd) = input_scroll_params("DOWN", 2)?
+    assert df == INPUT_MOUSEEVENTF_WHEEL && dd == -240
+    let (rf, rd_val) = input_scroll_params("right", 1)?
+    assert rf == INPUT_MOUSEEVENTF_HWHEEL && rd_val == 120
+    let (lf, ld_val) = input_scroll_params("left", 50)?
+    assert lf == INPUT_MOUSEEVENTF_HWHEEL && ld_val == -6000
+
+    assert (try input_scroll_params("up", 0)).is_err()
+    assert (try input_scroll_params("up", 51)).is_err()
+    assert (try input_scroll_params("up", -1)).is_err()
+    assert (try input_scroll_params("diagonal", 1)).is_err()
+}
+
+test "win32_input: extended VK classification and VkKeyScanW layout resolution" {
+    assert input_is_extended_vk(INPUT_VK_PRIOR)
+    assert input_is_extended_vk(INPUT_VK_NEXT)
+    assert input_is_extended_vk(INPUT_VK_END)
+    assert input_is_extended_vk(INPUT_VK_HOME)
+    assert input_is_extended_vk(INPUT_VK_LEFT)
+    assert input_is_extended_vk(INPUT_VK_UP)
+    assert input_is_extended_vk(INPUT_VK_RIGHT)
+    assert input_is_extended_vk(INPUT_VK_DOWN)
+    assert input_is_extended_vk(INPUT_VK_INSERT)
+    assert input_is_extended_vk(INPUT_VK_DELETE)
+    assert !input_is_extended_vk(INPUT_VK_RETURN)
+    assert !input_is_extended_vk(INPUT_VK_TAB)
+    assert !input_is_extended_vk(0x41u16)
+
+    // Verify Win32 VkKeyScanW chord resolution without sending any input.
+    provide { WinUser } {
+        let (mods, vk) = input_resolve_chord_win32(parse_chord_string("?")?)?
+        assert mods.len() == 1
+        assert mods[0] == INPUT_VK_SHIFT
+        assert vk > 0u16 && vk < 256u16
+
+        let (mods2, vk2) = input_resolve_chord_win32(parse_chord_string("ctrl+a")?)?
+        assert mods2.len() == 1
+        assert mods2[0] == INPUT_VK_CONTROL
+        assert vk2 == 0x41u16
+    }
+}

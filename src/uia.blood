@@ -1,0 +1,1451 @@
+/// Pure Blood Windows COM UI Automation engine via `@indirect` `ComVtbl` + `WinOle`.
+/// Uses single-IPC `TreeScope_Subtree` cached reads with automatic `TreeScope_Element`
+/// + `ControlViewWalker` fallback and deterministic COM reference counting.
+namespace bcu
+
+// ============================================================================
+// UIA constants (Windows 10 SDK UIAutomationClient.h)
+// ============================================================================
+
+const UIA_COINIT_MULTITHREADED: u32 = 0
+const UIA_CLSCTX_INPROC_SERVER: u32 = 1
+const UIA_RPC_E_CHANGED_MODE: i32 = -2147417850
+
+const UIA_TREE_SCOPE_ELEMENT: i32 = 1
+const UIA_TREE_SCOPE_SUBTREE: i32 = 7
+const UIA_ELEMENT_MODE_FULL: i32 = 1
+
+const UIA_VT_ARRAY_I4: u16 = 0x2003
+const UIA_VT_ARRAY_INT: u16 = 0x2016
+
+const UIA_CT_CHECK_BOX: i32 = 50002
+const UIA_CT_LIST_ITEM: i32 = 50007
+const UIA_CT_MENU_ITEM: i32 = 50011
+const UIA_CT_RADIO_BUTTON: i32 = 50013
+const UIA_CT_TAB_ITEM: i32 = 50019
+const UIA_CT_TREE_ITEM: i32 = 50024
+const UIA_CT_TITLE_BAR: i32 = 50037
+
+// Cached Property IDs (all 16)
+const UIA_PROP_RUNTIME_ID: i32 = 30000
+const UIA_PROP_BOUNDING_RECT: i32 = 30001
+const UIA_PROP_CONTROL_TYPE: i32 = 30003
+const UIA_PROP_NAME: i32 = 30005
+const UIA_PROP_FOCUSED: i32 = 30008
+const UIA_PROP_FOCUSABLE: i32 = 30009
+const UIA_PROP_ENABLED: i32 = 30010
+const UIA_PROP_AUTOMATION_ID: i32 = 30011
+const UIA_PROP_CLASS_NAME: i32 = 30012
+const UIA_PROP_PASSWORD: i32 = 30019
+const UIA_PROP_OFFSCREEN: i32 = 30022
+const UIA_PROP_VALUE: i32 = 30045
+const UIA_PROP_VALUE_READONLY: i32 = 30046
+const UIA_PROP_EXPAND_STATE: i32 = 30070
+const UIA_PROP_SELECTED: i32 = 30079
+const UIA_PROP_TOGGLE_STATE: i32 = 30086
+
+// Pattern IDs (all 6)
+const UIA_PAT_INVOKE: i32 = 10000
+const UIA_PAT_VALUE: i32 = 10002
+const UIA_PAT_SCROLL: i32 = 10004
+const UIA_PAT_EXPAND: i32 = 10005
+const UIA_PAT_SELECT: i32 = 10010
+const UIA_PAT_TOGGLE: i32 = 10015
+
+// ScrollAmount enum values
+const UIA_SCROLL_LARGE_DEC: i32 = 0
+const UIA_SCROLL_SMALL_DEC: i32 = 1
+const UIA_SCROLL_NO_AMOUNT: i32 = 2
+const UIA_SCROLL_LARGE_INC: i32 = 3
+const UIA_SCROLL_SMALL_INC: i32 = 4
+
+// ============================================================================
+// Verified Windows 10 SDK GUIDs
+// ============================================================================
+
+priv fn uia_clsid_automation8() -> Guid {
+    // e22ad333-b25f-460c-83d0-0581107395c9
+    Guid {
+        data1: 0xe22ad333u32,
+        data2: 0xb25fu16,
+        data3: 0x460cu16,
+        data4: [0x83u8, 0xd0u8, 0x05u8, 0x81u8, 0x10u8, 0x73u8, 0x95u8, 0xc9u8],
+    }
+}
+
+priv fn uia_clsid_automation() -> Guid {
+    // ff48dba4-60ef-4201-aa87-54103eef594e
+    Guid {
+        data1: 0xff48dba4u32,
+        data2: 0x60efu16,
+        data3: 0x4201u16,
+        data4: [0xaau8, 0x87u8, 0x54u8, 0x10u8, 0x3eu8, 0xefu8, 0x59u8, 0x4eu8],
+    }
+}
+
+priv fn uia_iid_automation() -> Guid {
+    // 30cbe57d-d9d0-452a-ab13-7ac5ac4825ee
+    Guid {
+        data1: 0x30cbe57du32,
+        data2: 0xd9d0u16,
+        data3: 0x452au16,
+        data4: [0xabu8, 0x13u8, 0x7au8, 0xc5u8, 0xacu8, 0x48u8, 0x25u8, 0xeeu8],
+    }
+}
+
+priv fn uia_iid_invoke_pattern() -> Guid {
+    // fb377fbe-8ea6-46d5-9c73-6499642d3059
+    Guid {
+        data1: 0xfb377fbeu32,
+        data2: 0x8ea6u16,
+        data3: 0x46d5u16,
+        data4: [0x9cu8, 0x73u8, 0x64u8, 0x99u8, 0x64u8, 0x2du8, 0x30u8, 0x59u8],
+    }
+}
+
+priv fn uia_iid_value_pattern() -> Guid {
+    // a94cd8b1-0844-4cd6-9d2d-640537ab39e9
+    Guid {
+        data1: 0xa94cd8b1u32,
+        data2: 0x0844u16,
+        data3: 0x4cd6u16,
+        data4: [0x9du8, 0x2du8, 0x64u8, 0x05u8, 0x37u8, 0xabu8, 0x39u8, 0xe9u8],
+    }
+}
+
+priv fn uia_iid_expand_collapse_pattern() -> Guid {
+    // 619be086-1f4e-4ee4-bafa-210128738730
+    Guid {
+        data1: 0x619be086u32,
+        data2: 0x1f4eu16,
+        data3: 0x4ee4u16,
+        data4: [0xbau8, 0xfau8, 0x21u8, 0x01u8, 0x28u8, 0x73u8, 0x87u8, 0x30u8],
+    }
+}
+
+priv fn uia_iid_selection_item_pattern() -> Guid {
+    // a8efa66a-0fda-421a-9194-38021f3578ea
+    Guid {
+        data1: 0xa8efa66au32,
+        data2: 0x0fdau16,
+        data3: 0x421au16,
+        data4: [0x91u8, 0x94u8, 0x38u8, 0x02u8, 0x1fu8, 0x35u8, 0x78u8, 0xeau8],
+    }
+}
+
+priv fn uia_iid_toggle_pattern() -> Guid {
+    // 94cf8058-9b8d-4ab9-8bfd-4cd0a33c8c70
+    Guid {
+        data1: 0x94cf8058u32,
+        data2: 0x9b8du16,
+        data3: 0x4ab9u16,
+        data4: [0x8bu8, 0xfdu8, 0x4cu8, 0xd0u8, 0xa3u8, 0x3cu8, 0x8cu8, 0x70u8],
+    }
+}
+
+priv fn uia_iid_scroll_pattern() -> Guid {
+    // 88f4d42a-e881-459d-a77c-73bbbb7e02dc
+    Guid {
+        data1: 0x88f4d42au32,
+        data2: 0xe881u16,
+        data3: 0x459du16,
+        data4: [0xa7u8, 0x7cu8, 0x73u8, 0xbbu8, 0xbbu8, 0x7eu8, 0x02u8, 0xdcu8],
+    }
+}
+
+// ============================================================================
+// Low-level COM vtable call helpers
+// ============================================================================
+
+priv fn uia_hr_0(obj: u64, slot: u64) -> i32 needs { std.Unsafe, ComVtbl } {
+    let fp = com_vtable_slot(obj, slot)
+    if fp == 0 { return -2147467261 }
+    ComVtbl.hr_0(fp, obj)
+}
+
+priv fn uia_hr_1_i32(obj: u64, slot: u64, a: i32) -> i32 needs { std.Unsafe, ComVtbl } {
+    let fp = com_vtable_slot(obj, slot)
+    if fp == 0 { return -2147467261 }
+    ComVtbl.hr_1_i32(fp, obj, a)
+}
+
+priv fn uia_hr_1_u64(obj: u64, slot: u64, a: u64) -> i32 needs { std.Unsafe, ComVtbl } {
+    let fp = com_vtable_slot(obj, slot)
+    if fp == 0 { return -2147467261 }
+    ComVtbl.hr_1_u64(fp, obj, a)
+}
+
+priv fn uia_hr_2_i32(obj: u64, slot: u64, a: i32, b: i32) -> i32 needs { std.Unsafe, ComVtbl } {
+    let fp = com_vtable_slot(obj, slot)
+    if fp == 0 { return -2147467261 }
+    ComVtbl.hr_2_i32(fp, obj, a, b)
+}
+
+priv fn uia_hr_out_u64(obj: u64, slot: u64, mut out_val: u64) -> i32 needs { std.Unsafe, ComVtbl } {
+    let fp = com_vtable_slot(obj, slot)
+    if fp == 0 { return -2147467261 }
+    ComVtbl.hr_out_u64(fp, obj, mut out_val)
+}
+
+priv fn uia_hr_out_i32(obj: u64, slot: u64, mut out_val: i32) -> i32 needs { std.Unsafe, ComVtbl } {
+    let fp = com_vtable_slot(obj, slot)
+    if fp == 0 { return -2147467261 }
+    ComVtbl.hr_out_i32(fp, obj, mut out_val)
+}
+
+priv fn uia_hr_out_rect(obj: u64, slot: u64, mut out_rect: WinRect) -> i32 needs { std.Unsafe, ComVtbl } {
+    let fp = com_vtable_slot(obj, slot)
+    if fp == 0 { return -2147467261 }
+    ComVtbl.hr_out_rect(fp, obj, mut out_rect)
+}
+
+priv fn uia_hr_i32_out_u64(obj: u64, slot: u64, idx: i32, mut out_val: u64) -> i32 needs { std.Unsafe, ComVtbl } {
+    let fp = com_vtable_slot(obj, slot)
+    if fp == 0 { return -2147467261 }
+    ComVtbl.hr_i32_out_u64(fp, obj, idx, mut out_val)
+}
+
+priv fn uia_hr_i32_out_var(obj: u64, slot: u64, prop_id: i32, mut out_var: WinVariant) -> i32 needs { std.Unsafe, ComVtbl } {
+    let fp = com_vtable_slot(obj, slot)
+    if fp == 0 { return -2147467261 }
+    ComVtbl.hr_i32_out_var(fp, obj, prop_id, mut out_var)
+}
+
+priv fn uia_hr_u64_u64_out_u64(obj: u64, slot: u64, a: u64, b: u64, mut out_val: u64) -> i32 needs { std.Unsafe, ComVtbl } {
+    let fp = com_vtable_slot(obj, slot)
+    if fp == 0 { return -2147467261 }
+    ComVtbl.hr_u64_u64_out_u64(fp, obj, a, b, mut out_val)
+}
+
+priv fn uia_hr_i32_guid_out_u64(obj: u64, slot: u64, pat_id: i32, iid: Guid, mut out_val: u64) -> i32 needs { std.Unsafe, ComVtbl } {
+    let fp = com_vtable_slot(obj, slot)
+    if fp == 0 { return -2147467261 }
+    ComVtbl.hr_i32_guid_out_u64(fp, obj, pat_id, iid, mut out_val)
+}
+
+priv fn uia_format_hr(prefix: str, hr: i32) -> str {
+    let hex: [u8; 16] = b"0123456789abcdef"
+    let bits = hr.to_u32()
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + 14)
+    out.push_str(prefix)
+    out.push_str(" (hr=0x")
+    for i in 0..8u32 {
+        let shift = (7u32 - i) * 4u32
+        let nibble = ((bits >> shift) & 0xFu32).to_u64()
+        out.push_byte(hex[nibble])
+    }
+    out.push_byte(')')
+    out.to_str() ?? prefix.clone()
+}
+
+// ============================================================================
+// BSTR, SAFEARRAY, Rect, and ControlType helpers
+// ============================================================================
+
+priv fn uia_bstr_to_str_and_free(bstr: u64) -> str needs { std.Unsafe, WinOle } {
+    if bstr == 0 { return "" }
+    let n = WinOle.sys_string_len(bstr).to_u64()
+    if n == 0 {
+        WinOle.sys_free_string(bstr)
+        return ""
+    }
+    let units: Vec<u16> = Vec.with_capacity(n)
+    let ptr = std.ffi.Ptr.from_raw<u16>(bstr)
+    for i in 0..n {
+        units.push(ptr.read_at(i))
+    }
+    WinOle.sys_free_string(bstr)
+    utf16_to_utf8(units)
+}
+
+priv fn uia_str_to_bstr(s: str) -> u64 needs { WinOle } {
+    let units = utf8_to_utf16_z(s)
+    let n: u32 = if units.len() > 0 { (units.len() - 1).to_u32() } else { 0u32 }
+    WinOle.sys_alloc_string_len(units, n)
+}
+
+priv fn uia_read_safearray_i32(psa: u64) -> Vec<i32> needs { std.Unsafe, WinOle } {
+    if psa == 0 { return [] }
+    let lbound: i32 = 0
+    let ubound: i32 = 0
+    if WinOle.safe_array_get_lbound(psa, 1u32, mut lbound) < 0 { return [] }
+    if WinOle.safe_array_get_ubound(psa, 1u32, mut ubound) < 0 { return [] }
+    if ubound < lbound { return [] }
+    let count64 = ubound.to_i64() - lbound.to_i64() + 1
+    if count64 <= 0 || count64 > 256 { return [] }
+    let data_ptr: u64 = 0
+    if WinOle.safe_array_access_data(psa, mut data_ptr) < 0 { return [] }
+    let out: Vec<i32> = Vec.with_capacity(count64.to_u64())
+    if data_ptr != 0 {
+        let p = std.ffi.Ptr.from_raw<i32>(data_ptr)
+        for i in 0..count64.to_u64() {
+            out.push(p.read_at(i))
+        }
+    }
+    let _ = WinOle.safe_array_unaccess_data(psa)
+    out
+}
+
+priv fn uia_read_runtime_id(el: u64) -> (Vec<i32>, bool) needs { std.Unsafe, WinOle, ComVtbl } {
+    let v = WinVariant.empty()
+    let hr = uia_hr_i32_out_var(el, 12, UIA_PROP_RUNTIME_ID, mut v)
+    if hr >= 0 {
+        let is_i32_arr = (v.vt == UIA_VT_ARRAY_I4 || v.vt == UIA_VT_ARRAY_INT) && v.val0 != 0
+        if is_i32_arr {
+            let rid = uia_read_safearray_i32(v.val0)
+            let _ = WinOle.variant_clear(mut v)
+            if !rid.is_empty() {
+                return (rid, true)
+            }
+        } else {
+            let _ = WinOle.variant_clear(mut v)
+        }
+    }
+
+    // Fallback to live GetRuntimeId (slot 4)
+    let psa: u64 = 0
+    let hr2 = uia_hr_out_u64(el, 4, mut psa)
+    if hr2 >= 0 && psa != 0 {
+        let rid = uia_read_safearray_i32(psa)
+        let _ = WinOle.safe_array_destroy(psa)
+        return (rid, true)
+    }
+    if psa != 0 {
+        let _ = WinOle.safe_array_destroy(psa)
+    }
+    ([], false)
+}
+
+priv fn uia_winrect_to_rect(wr: WinRect) -> Option<Rect> {
+    let w64 = wr.right.to_i64() - wr.left.to_i64()
+    let h64 = wr.bottom.to_i64() - wr.top.to_i64()
+    if w64 <= 0 || h64 <= 0 || w64 > 2_147_483_647 || h64 > 2_147_483_647 {
+        return .None
+    }
+    .Some(Rect { x: wr.left, y: wr.top, w: w64.to_i32(), h: h64.to_i32() })
+}
+
+priv fn uia_control_type_role(ct: i32) -> str {
+    match ct {
+        50000 => "Button",
+        50001 => "Calendar",
+        50002 => "CheckBox",
+        50003 => "ComboBox",
+        50004 => "Edit",
+        50005 => "Hyperlink",
+        50006 => "Image",
+        50007 => "ListItem",
+        50008 => "List",
+        50009 => "Menu",
+        50010 => "MenuBar",
+        50011 => "MenuItem",
+        50012 => "ProgressBar",
+        50013 => "RadioButton",
+        50014 => "ScrollBar",
+        50015 => "Slider",
+        50016 => "Spinner",
+        50017 => "StatusBar",
+        50018 => "Tab",
+        50019 => "TabItem",
+        50020 => "Text",
+        50021 => "ToolBar",
+        50022 => "ToolTip",
+        50023 => "Tree",
+        50024 => "TreeItem",
+        50025 => "Custom",
+        50026 => "Group",
+        50027 => "Thumb",
+        50028 => "DataGrid",
+        50029 => "DataItem",
+        50030 => "Document",
+        50031 => "SplitButton",
+        50032 => "Window",
+        50033 => "Pane",
+        50034 => "Header",
+        50035 => "HeaderItem",
+        50036 => "Table",
+        50037 => "TitleBar",
+        50038 => "Separator",
+        50039 => "SemanticZoom",
+        50040 => "AppBar",
+        _ => "Unknown",
+    }
+}
+
+priv fn uia_get_cached_pattern(el: u64, pat_id: i32, iid: Guid) -> u64 needs { std.Unsafe, ComVtbl } {
+    let out: u64 = 0
+    let hr = uia_hr_i32_guid_out_u64(el, 15, pat_id, iid, mut out)
+    if hr < 0 { return 0 }
+    out
+}
+
+priv fn uia_release_vec(elements: Vec<u64>) needs { std.Unsafe, ComVtbl } {
+    for i in 0..elements.len() {
+        com_release(elements[i])
+    }
+}
+
+priv fn uia_build_cache_request(uia: u64, scope: i32, filter_cond: u64) -> (u64, i32) needs { std.Unsafe, ComVtbl } {
+    let req: u64 = 0
+    let hr = uia_hr_out_u64(uia, 20, mut req)
+    if hr < 0 || req == 0 {
+        return (0, if hr < 0 { hr } else { -2147467259 })
+    }
+
+    let hr_scope = uia_hr_1_i32(req, 7, scope)
+    if hr_scope < 0 {
+        com_release(req)
+        return (0, hr_scope)
+    }
+
+    if filter_cond != 0 {
+        let hr_filter = uia_hr_1_u64(req, 9, filter_cond)
+        if hr_filter < 0 {
+            com_release(req)
+            return (0, hr_filter)
+        }
+    }
+
+    let hr_mode = uia_hr_1_i32(req, 11, UIA_ELEMENT_MODE_FULL)
+    if hr_mode < 0 {
+        com_release(req)
+        return (0, hr_mode)
+    }
+
+    let props: [i32; 16] = [
+        UIA_PROP_RUNTIME_ID,
+        UIA_PROP_BOUNDING_RECT,
+        UIA_PROP_CONTROL_TYPE,
+        UIA_PROP_NAME,
+        UIA_PROP_FOCUSED,
+        UIA_PROP_FOCUSABLE,
+        UIA_PROP_ENABLED,
+        UIA_PROP_AUTOMATION_ID,
+        UIA_PROP_CLASS_NAME,
+        UIA_PROP_PASSWORD,
+        UIA_PROP_OFFSCREEN,
+        UIA_PROP_VALUE,
+        UIA_PROP_VALUE_READONLY,
+        UIA_PROP_EXPAND_STATE,
+        UIA_PROP_SELECTED,
+        UIA_PROP_TOGGLE_STATE,
+    ]
+    for i in 0..16u64 {
+        let _ = uia_hr_1_i32(req, 3, props[i])
+    }
+
+    let pats: [i32; 6] = [
+        UIA_PAT_INVOKE,
+        UIA_PAT_VALUE,
+        UIA_PAT_SCROLL,
+        UIA_PAT_EXPAND,
+        UIA_PAT_SELECT,
+        UIA_PAT_TOGGLE,
+    ]
+    for i in 0..6u64 {
+        let _ = uia_hr_1_i32(req, 4, pats[i])
+    }
+
+    (req, 0)
+}
+
+// ============================================================================
+// Pattern selection helpers (private mirror of policy press routing)
+// ============================================================================
+
+priv fn uia_has_pattern(patterns: Vec<str>, name: str) -> bool {
+    for i in 0..patterns.len() {
+        if patterns[i] == name { return true }
+    }
+    false
+}
+
+priv fn uia_norm_role(role: str) -> str {
+    let trimmed = ascii_lower(role.trim())
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b != ' ' {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn uia_is_selection_item(node: UiaNode) -> bool {
+    let ct = node.control_type
+    if ct == UIA_CT_LIST_ITEM || ct == UIA_CT_MENU_ITEM || ct == UIA_CT_RADIO_BUTTON
+        || ct == UIA_CT_TAB_ITEM || ct == UIA_CT_TREE_ITEM {
+        return true
+    }
+    let nr = uia_norm_role(node.role)
+    nr == "listitem" || nr == "menuitem" || nr == "radiobutton" || nr == "tabitem" || nr == "treeitem"
+}
+
+priv fn uia_is_checkbox_like(node: UiaNode) -> bool {
+    if node.control_type == UIA_CT_CHECK_BOX || uia_norm_role(node.role) == "checkbox" {
+        return true
+    }
+    if node.toggle_state is .None {
+        return false
+    }
+    if uia_is_selection_item(node)
+        && (uia_has_pattern(node.patterns, "select") || uia_has_pattern(node.patterns, "expand")) {
+        return false
+    }
+    true
+}
+
+priv fn uia_choose_press_pattern(node: UiaNode) -> Option<str> {
+    if uia_has_pattern(node.patterns, "toggle") && uia_is_checkbox_like(node) {
+        return .Some("toggle")
+    }
+    if uia_has_pattern(node.patterns, "select") && uia_is_selection_item(node) {
+        return .Some("select")
+    }
+    if uia_has_pattern(node.patterns, "expand") {
+        if node.expand_state is .Some(st) {
+            if st == 0 || st == 2 { return .Some("expand") }
+            if st == 1 { return .Some("collapse") }
+        }
+    }
+    if uia_has_pattern(node.patterns, "invoke") {
+        return .Some("invoke")
+    }
+    .None
+}
+
+// ============================================================================
+// Public UiaClient type & lifecycle
+// ============================================================================
+
+pub struct UiaClient {
+    priv com_initialized: bool
+    priv uia: u64
+    priv subtree_req: u64
+    priv elem_req: u64
+    priv walker: u64
+    priv init_error: Option<str>
+}
+
+pub fn UiaClient.init() -> UiaClient needs { std.Unsafe, WinUser, WinKernel, WinOle, ComVtbl } {
+    // Ensure physical pixel coordinates from UIA; ignore if already fixed by host.
+    let _ = WinUser.set_process_dpi_awareness_context(-4i64)
+
+    let hr_com = WinOle.co_initialize_ex(0u64, UIA_COINIT_MULTITHREADED)
+    let com_initialized = hr_com >= 0
+    if hr_com < 0 && hr_com != UIA_RPC_E_CHANGED_MODE {
+        return UiaClient {
+            com_initialized: false,
+            uia: 0,
+            subtree_req: 0,
+            elem_req: 0,
+            walker: 0,
+            init_error: .Some(uia_format_hr("CoInitializeEx failed", hr_com)),
+        }
+    }
+
+    let iid = uia_iid_automation()
+    let uia: u64 = 0
+    let hr_inst = WinOle.co_create_instance(uia_clsid_automation8(), 0u64, UIA_CLSCTX_INPROC_SERVER, iid, mut uia)
+    if hr_inst < 0 || uia == 0 {
+        uia = 0
+        hr_inst = WinOle.co_create_instance(uia_clsid_automation(), 0u64, UIA_CLSCTX_INPROC_SERVER, iid, mut uia)
+    }
+    if hr_inst < 0 || uia == 0 {
+        return UiaClient {
+            com_initialized,
+            uia: 0,
+            subtree_req: 0,
+            elem_req: 0,
+            walker: 0,
+            init_error: .Some(uia_format_hr("CoCreateInstance(CUIAutomation) failed", hr_inst)),
+        }
+    }
+
+    let cond: u64 = 0
+    let _ = uia_hr_out_u64(uia, 18, mut cond)
+
+    let (subtree_req, hr_sub) = uia_build_cache_request(uia, UIA_TREE_SCOPE_SUBTREE, cond)
+    if hr_sub < 0 || subtree_req == 0 {
+        com_release(cond)
+        com_release(uia)
+        return UiaClient {
+            com_initialized,
+            uia: 0,
+            subtree_req: 0,
+            elem_req: 0,
+            walker: 0,
+            init_error: .Some(uia_format_hr("CreateCacheRequest(Subtree) failed", hr_sub)),
+        }
+    }
+
+    let (elem_req, hr_el) = uia_build_cache_request(uia, UIA_TREE_SCOPE_ELEMENT, cond)
+    com_release(cond)
+    if hr_el < 0 || elem_req == 0 {
+        com_release(subtree_req)
+        com_release(uia)
+        return UiaClient {
+            com_initialized,
+            uia: 0,
+            subtree_req: 0,
+            elem_req: 0,
+            walker: 0,
+            init_error: .Some(uia_format_hr("CreateCacheRequest(Element) failed", hr_el)),
+        }
+    }
+
+    let walker: u64 = 0
+    let hr_w = uia_hr_out_u64(uia, 14, mut walker)
+    if hr_w < 0 || walker == 0 {
+        com_release(elem_req)
+        com_release(subtree_req)
+        com_release(uia)
+        return UiaClient {
+            com_initialized,
+            uia: 0,
+            subtree_req: 0,
+            elem_req: 0,
+            walker: 0,
+            init_error: .Some(uia_format_hr("get_ControlViewWalker failed", hr_w)),
+        }
+    }
+
+    UiaClient {
+        com_initialized,
+        uia,
+        subtree_req,
+        elem_req,
+        walker,
+        init_error: .None,
+    }
+}
+
+pub fn UiaClient.close(mut c: UiaClient) needs { std.Unsafe, WinOle, ComVtbl } {
+    if c.walker != 0 {
+        com_release(c.walker)
+        c.walker = 0
+    }
+    if c.elem_req != 0 {
+        com_release(c.elem_req)
+        c.elem_req = 0
+    }
+    if c.subtree_req != 0 {
+        com_release(c.subtree_req)
+        c.subtree_req = 0
+    }
+    if c.uia != 0 {
+        com_release(c.uia)
+        c.uia = 0
+    }
+    if c.com_initialized {
+        WinOle.co_uninitialize()
+        c.com_initialized = false
+    }
+}
+
+// ============================================================================
+// Subtree-cached traversal & node extraction
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct UiaStackItem {
+    el: u64
+    depth: u32
+}
+
+priv fn uia_collect_children_walker(
+    walker: u64,
+    elem_req: u64,
+    parent: u64,
+    mut out_children: Vec<u64>,
+) -> bool needs { std.Unsafe, ComVtbl } {
+    let cur: u64 = 0
+    let hr = uia_hr_u64_u64_out_u64(walker, 10, parent, elem_req, mut cur)
+    if hr < 0 { return false }
+    while cur != 0 {
+        out_children.push(cur)
+        let nxt: u64 = 0
+        let hr_next = uia_hr_u64_u64_out_u64(walker, 12, cur, elem_req, mut nxt)
+        if hr_next < 0 { return false }
+        cur = nxt
+    }
+    true
+}
+
+priv fn uia_collect_children(
+    c: UiaClient,
+    parent: u64,
+    use_subtree: bool,
+    mut out_children: Vec<u64>,
+) -> bool needs { std.Unsafe, ComVtbl } {
+    if use_subtree {
+        let arr: u64 = 0
+        let hr = uia_hr_out_u64(parent, 19, mut arr)
+        if hr >= 0 {
+            if arr == 0 { return true }
+            let count: i32 = 0
+            let hr_len = uia_hr_out_i32(arr, 3, mut count)
+            if hr_len >= 0 && count > 0 {
+                let i: i32 = 0
+                while i < count {
+                    let child: u64 = 0
+                    let hr_get = uia_hr_i32_out_u64(arr, 4, i, mut child)
+                    if hr_get >= 0 && child != 0 {
+                        out_children.push(child)
+                    }
+                    i += 1
+                }
+            }
+            com_release(arr)
+            return hr_len >= 0
+        }
+        // Fallback to TreeWalker + TreeScope_Element if GetCachedChildren failed.
+    }
+    uia_collect_children_walker(c.walker, c.elem_req, parent, mut out_children)
+}
+
+priv fn uia_collect(
+    c: UiaClient,
+    hwnd: u64,
+    max_nodes: u64,
+    max_depth: u32,
+    keep_elements: bool,
+) -> (UiaRead, Vec<u64>) needs { std.Unsafe, WinUser, WinOle, ComVtbl } {
+    if c.init_error is .Some(err_msg) {
+        return (
+            UiaRead {
+                nodes: [],
+                complete: false,
+                unreadable: 0,
+                scanned: 0,
+                root_name: "",
+                error: .Some("UI Automation unavailable: $err_msg"),
+            },
+            [],
+        )
+    }
+    if c.uia == 0 {
+        return (
+            UiaRead {
+                nodes: [],
+                complete: false,
+                unreadable: 0,
+                scanned: 0,
+                root_name: "",
+                error: .Some("UiaClient is closed"),
+            },
+            [],
+        )
+    }
+    if hwnd == 0 || WinUser.is_window(hwnd) == 0 {
+        return (
+            UiaRead {
+                nodes: [],
+                complete: false,
+                unreadable: 0,
+                scanned: 0,
+                root_name: "",
+                error: .Some("window unavailable: hwnd is not a live window"),
+            },
+            [],
+        )
+    }
+
+    let root: u64 = 0
+    let use_subtree = true
+    let hr_root = uia_hr_u64_u64_out_u64(c.uia, 10, hwnd, c.subtree_req, mut root)
+    if hr_root < 0 || root == 0 {
+        root = 0
+        use_subtree = false
+        hr_root = uia_hr_u64_u64_out_u64(c.uia, 10, hwnd, c.elem_req, mut root)
+    }
+    if hr_root < 0 || root == 0 {
+        return (
+            UiaRead {
+                nodes: [],
+                complete: false,
+                unreadable: 0,
+                scanned: 0,
+                root_name: "",
+                error: .Some(uia_format_hr("window unavailable: ElementFromHandleBuildCache failed", hr_root)),
+            },
+            [],
+        )
+    }
+
+    let nodes: Vec<UiaNode> = []
+    let kept: Vec<u64> = []
+    let stack: Vec<UiaStackItem> = []
+    let children_buf: Vec<u64> = []
+    stack.push(UiaStackItem { el: root, depth: 0u32 })
+
+    let scanned: u64 = 0
+    let unreadable: u64 = 0
+    let node_limit_hit = false
+    let depth_limit_hit = false
+    let root_name: str = ""
+
+    while (try stack.pop()).ok() is .Some(item) {
+        let el = item.el
+        let depth = item.depth
+        scanned += 1
+
+        let ct: i32 = 0
+        let offscreen_i: i32 = 0
+        let wr = WinRect { left: 0, top: 0, right: 0, bottom: 0 }
+        let hr_ct = uia_hr_out_i32(el, 53, mut ct)
+        let hr_off = uia_hr_out_i32(el, 70, mut offscreen_i)
+        let hr_rect = uia_hr_out_rect(el, 75, mut wr)
+        if hr_ct < 0 || hr_off < 0 || hr_rect < 0 {
+            unreadable += 1
+            com_release(el)
+            continue
+        }
+
+        if ct == UIA_CT_TITLE_BAR {
+            com_release(el)
+            continue
+        }
+        let rect_opt = uia_winrect_to_rect(wr)
+        if offscreen_i != 0 {
+            com_release(el)
+            continue
+        }
+        let .Some(rect) = rect_opt else {
+            com_release(el)
+            continue
+        }
+        if rect.area() <= 0 {
+            com_release(el)
+            continue
+        }
+
+        if depth > max_depth {
+            depth_limit_hit = true
+            com_release(el)
+            break
+        }
+        if nodes.len() >= max_nodes {
+            node_limit_hit = true
+            com_release(el)
+            break
+        }
+
+        let failed = false
+        let (runtime_id, rid_ok) = uia_read_runtime_id(el)
+        if !rid_ok { failed = true }
+
+        let name_bstr: u64 = 0
+        let name: str = if uia_hr_out_u64(el, 55, mut name_bstr) >= 0 {
+            uia_bstr_to_str_and_free(name_bstr)
+        } else {
+            failed = true
+            ""
+        }
+
+        let aid_bstr: u64 = 0
+        let automation_id: str = if uia_hr_out_u64(el, 61, mut aid_bstr) >= 0 {
+            uia_bstr_to_str_and_free(aid_bstr)
+        } else {
+            failed = true
+            ""
+        }
+
+        let cls_bstr: u64 = 0
+        let class_name: str = if uia_hr_out_u64(el, 62, mut cls_bstr) >= 0 {
+            uia_bstr_to_str_and_free(cls_bstr)
+        } else {
+            failed = true
+            ""
+        }
+
+        let enabled_i: i32 = 0
+        let enabled = if uia_hr_out_i32(el, 60, mut enabled_i) >= 0 {
+            enabled_i != 0
+        } else {
+            failed = true
+            false
+        }
+
+        let focused_i: i32 = 0
+        let focused = if uia_hr_out_i32(el, 58, mut focused_i) >= 0 {
+            focused_i != 0
+        } else {
+            failed = true
+            false
+        }
+
+        let focusable_i: i32 = 0
+        let focusable = if uia_hr_out_i32(el, 59, mut focusable_i) >= 0 {
+            focusable_i != 0
+        } else {
+            failed = true
+            false
+        }
+
+        // Password safety: fail CLOSED (password = true) if get_CachedIsPassword fails.
+        let password_i: i32 = 0
+        let password = if uia_hr_out_i32(el, 67, mut password_i) >= 0 {
+            password_i != 0
+        } else {
+            failed = true
+            true
+        }
+
+        let patterns: Vec<str> = []
+        let toggle_state: Option<i32> = .None
+        let selected: Option<bool> = .None
+        let expand_state: Option<i32> = .None
+        let value_readonly: Option<bool> = .None
+        let value: Option<str> = .None
+
+        let pat_invoke = uia_get_cached_pattern(el, UIA_PAT_INVOKE, uia_iid_invoke_pattern())
+        if pat_invoke != 0 {
+            patterns.push("invoke")
+            com_release(pat_invoke)
+        }
+
+        let pat_toggle = uia_get_cached_pattern(el, UIA_PAT_TOGGLE, uia_iid_toggle_pattern())
+        if pat_toggle != 0 {
+            patterns.push("toggle")
+            let st: i32 = 0
+            if uia_hr_out_i32(pat_toggle, 5, mut st) >= 0 {
+                toggle_state = .Some(st)
+            } else {
+                failed = true
+            }
+            com_release(pat_toggle)
+        }
+
+        let pat_select = uia_get_cached_pattern(el, UIA_PAT_SELECT, uia_iid_selection_item_pattern())
+        if pat_select != 0 {
+            patterns.push("select")
+            let sel_i: i32 = 0
+            if uia_hr_out_i32(pat_select, 8, mut sel_i) >= 0 {
+                selected = .Some(sel_i != 0)
+            } else {
+                failed = true
+            }
+            com_release(pat_select)
+        }
+
+        let pat_expand = uia_get_cached_pattern(el, UIA_PAT_EXPAND, uia_iid_expand_collapse_pattern())
+        if pat_expand != 0 {
+            patterns.push("expand")
+            let est: i32 = 0
+            if uia_hr_out_i32(pat_expand, 6, mut est) >= 0 {
+                expand_state = .Some(est)
+            } else {
+                failed = true
+            }
+            com_release(pat_expand)
+        }
+
+        let pat_value = uia_get_cached_pattern(el, UIA_PAT_VALUE, uia_iid_value_pattern())
+        if pat_value != 0 {
+            patterns.push("value")
+            let ro_i: i32 = 0
+            if uia_hr_out_i32(pat_value, 7, mut ro_i) >= 0 {
+                value_readonly = .Some(ro_i != 0)
+            } else {
+                failed = true
+            }
+            // NEVER read ValuePattern.get_CachedValue when password == true!
+            if !password {
+                let val_bstr: u64 = 0
+                if uia_hr_out_u64(pat_value, 6, mut val_bstr) >= 0 {
+                    value = .Some(uia_bstr_to_str_and_free(val_bstr))
+                } else {
+                    failed = true
+                }
+            }
+            com_release(pat_value)
+        }
+
+        let pat_scroll = uia_get_cached_pattern(el, UIA_PAT_SCROLL, uia_iid_scroll_pattern())
+        if pat_scroll != 0 {
+            patterns.push("scroll")
+            com_release(pat_scroll)
+        }
+
+        if failed {
+            unreadable += 1
+        }
+
+        let kept_el = false
+        if !runtime_id.is_empty() {
+            if depth == 0 {
+                root_name = name.clone()
+            }
+            nodes.push(UiaNode {
+                runtime_id,
+                control_type: ct,
+                role: uia_control_type_role(ct),
+                name,
+                automation_id,
+                class_name,
+                rect,
+                enabled,
+                offscreen: false,
+                focusable,
+                focused,
+                password,
+                value,
+                patterns,
+                toggle_state,
+                selected,
+                expand_state,
+                value_readonly,
+                depth,
+            })
+            if keep_elements {
+                kept.push(el)
+                kept_el = true
+            }
+        } else if !failed {
+            unreadable += 1
+        }
+
+        // Collect children before releasing `el`.
+        children_buf.clear()
+        let children_ok = uia_collect_children(c, el, use_subtree, mut children_buf)
+        if !children_ok {
+            unreadable += 1
+        }
+        // Push in reverse so stack pop visits children in exact left-to-right pre-order.
+        let child_depth = depth + 1
+        let k = children_buf.len()
+        while k > 0 {
+            k -= 1
+            stack.push(UiaStackItem { el: children_buf[k], depth: child_depth })
+        }
+
+        if !kept_el {
+            com_release(el)
+        }
+    }
+
+    // Release any remaining unvisited COM elements on early break.
+    while (try stack.pop()).ok() is .Some(rem) {
+        com_release(rem.el)
+    }
+
+    if WinUser.is_window(hwnd) == 0 {
+        uia_release_vec(kept)
+        return (
+            UiaRead {
+                nodes: [],
+                complete: false,
+                unreadable: 0,
+                scanned: 0,
+                root_name: "",
+                error: .Some("window unavailable: window vanished during read"),
+            },
+            [],
+        )
+    }
+
+    let reasons: Vec<str> = []
+    if node_limit_hit {
+        reasons.push("truncated: node limit $max_nodes reached")
+    }
+    if depth_limit_hit {
+        reasons.push("truncated: depth limit $max_depth reached")
+    }
+    if unreadable > 0 {
+        reasons.push("$unreadable unreadable element(s)")
+    }
+    let complete = reasons.is_empty()
+    let error: Option<str> = if complete {
+        .None
+    } else {
+        .Some(std.text.join(reasons, "; "))
+    }
+
+    (
+        UiaRead {
+            nodes,
+            complete,
+            unreadable,
+            scanned,
+            root_name,
+            error,
+        },
+        kept,
+    )
+}
+
+pub fn UiaClient.read_window(
+    c: UiaClient,
+    hwnd: u64,
+    max_nodes: u64,
+    max_depth: u32,
+) -> UiaRead needs { std.Unsafe, WinUser, WinOle, ComVtbl } {
+    let (read, _kept) = uia_collect(c, hwnd, max_nodes, max_depth, false)
+    read
+}
+
+// ============================================================================
+// Pattern dispatch (Red-Team Finding #5 strict target verification)
+// ============================================================================
+
+priv fn uia_node_matches(
+    node: UiaNode,
+    runtime_id: Vec<i32>,
+    expected_role: Option<str>,
+    expected_name: Option<str>,
+    expected_automation_id: Option<str>,
+    expected_enabled: Option<bool>,
+) -> bool {
+    if node.runtime_id != runtime_id { return false }
+    if expected_role is .Some(r) && node.role != r { return false }
+    if expected_name is .Some(n) && node.name != n { return false }
+    if expected_automation_id is .Some(aid) && node.automation_id != aid { return false }
+    if expected_enabled is .Some(en) && node.enabled != en { return false }
+    true
+}
+
+priv fn uia_dispatch_on_match(
+    node: UiaNode,
+    el: u64,
+    action: str,
+    text: Option<str>,
+    press_pattern: Option<str>,
+    scroll_dir: Option<str>,
+    scroll_amount: i32,
+) -> DispatchOutcome needs { std.Unsafe, WinOle, ComVtbl } {
+    if action == "set" {
+        if node.password || !uia_has_pattern(node.patterns, "value") {
+            return DispatchOutcome { sent: false, via: "", error: .Some("NO_PATTERN"), uncertain: false }
+        }
+        let is_writable = match node.value_readonly {
+            .Some(ro) => !ro,
+            .None => false,
+        }
+        if !is_writable {
+            return DispatchOutcome { sent: false, via: "", error: .Some("NO_PATTERN"), uncertain: false }
+        }
+        let pat = uia_get_cached_pattern(el, UIA_PAT_VALUE, uia_iid_value_pattern())
+        if pat == 0 {
+            return DispatchOutcome { sent: false, via: "", error: .Some("NO_PATTERN"), uncertain: false }
+        }
+        let val_str = match text {
+            .Some(t) => t.clone(),
+            .None => "",
+        }
+        let bstr = uia_str_to_bstr(val_str)
+        let hr = uia_hr_1_u64(pat, 3, bstr)
+        if bstr != 0 {
+            WinOle.sys_free_string(bstr)
+        }
+        com_release(pat)
+        if hr < 0 {
+            return DispatchOutcome {
+                sent: true,
+                via: "ValuePattern",
+                error: .Some(uia_format_hr("ValuePattern.SetValue failed", hr)),
+                uncertain: true,
+            }
+        }
+        return DispatchOutcome { sent: true, via: "ValuePattern", error: .None, uncertain: false }
+    }
+
+    if action == "press" {
+        let chosen: str = match press_pattern {
+            .Some(p) => ascii_lower(p.trim()),
+            .None => match uia_choose_press_pattern(node) {
+                .Some(auto_pat) => auto_pat,
+                .None => {
+                    return DispatchOutcome { sent: false, via: "", error: .Some("NO_PATTERN"), uncertain: false }
+                }
+            },
+        }
+
+        let req_cap: str = ""
+        let pat_id: i32 = 0
+        let pat_iid = uia_iid_invoke_pattern()
+        let method_slot: u64 = 3
+        let via: str = ""
+
+        if chosen == "invoke" {
+            req_cap = "invoke"
+            pat_id = UIA_PAT_INVOKE
+            pat_iid = uia_iid_invoke_pattern()
+            method_slot = 3
+            via = "InvokePattern"
+        } else if chosen == "toggle" {
+            req_cap = "toggle"
+            pat_id = UIA_PAT_TOGGLE
+            pat_iid = uia_iid_toggle_pattern()
+            method_slot = 3
+            via = "TogglePattern"
+        } else if chosen == "select" {
+            req_cap = "select"
+            pat_id = UIA_PAT_SELECT
+            pat_iid = uia_iid_selection_item_pattern()
+            method_slot = 3
+            via = "SelectionItemSelect"
+        } else if chosen == "expand" {
+            req_cap = "expand"
+            pat_id = UIA_PAT_EXPAND
+            pat_iid = uia_iid_expand_collapse_pattern()
+            method_slot = 3
+            via = "ExpandCollapseExpand"
+        } else if chosen == "collapse" {
+            req_cap = "expand"
+            pat_id = UIA_PAT_EXPAND
+            pat_iid = uia_iid_expand_collapse_pattern()
+            method_slot = 4
+            via = "ExpandCollapseCollapse"
+        } else {
+            return DispatchOutcome { sent: false, via: "", error: .Some("NO_PATTERN"), uncertain: false }
+        }
+
+        if !uia_has_pattern(node.patterns, req_cap) {
+            return DispatchOutcome { sent: false, via: "", error: .Some("NO_PATTERN"), uncertain: false }
+        }
+        let pat = uia_get_cached_pattern(el, pat_id, pat_iid)
+        if pat == 0 {
+            return DispatchOutcome { sent: false, via: "", error: .Some("NO_PATTERN"), uncertain: false }
+        }
+        let hr = uia_hr_0(pat, method_slot)
+        com_release(pat)
+        if hr < 0 {
+            return DispatchOutcome {
+                sent: true,
+                via,
+                error: .Some(uia_format_hr("UIA press pattern failed", hr)),
+                uncertain: true,
+            }
+        }
+        return DispatchOutcome { sent: true, via, error: .None, uncertain: false }
+    }
+
+    if action == "scroll" {
+        if !uia_has_pattern(node.patterns, "scroll") {
+            return DispatchOutcome { sent: false, via: "", error: .Some("NO_PATTERN"), uncertain: false }
+        }
+        let dir = match scroll_dir {
+            .Some(d) => ascii_lower(d.trim()),
+            .None => "",
+        }
+        let horiz_small = UIA_SCROLL_NO_AMOUNT
+        let vert_small = UIA_SCROLL_NO_AMOUNT
+        let horiz_large = UIA_SCROLL_NO_AMOUNT
+        let vert_large = UIA_SCROLL_NO_AMOUNT
+
+        if dir == "up" {
+            vert_small = UIA_SCROLL_SMALL_DEC
+            vert_large = UIA_SCROLL_LARGE_DEC
+        } else if dir == "down" {
+            vert_small = UIA_SCROLL_SMALL_INC
+            vert_large = UIA_SCROLL_LARGE_INC
+        } else if dir == "left" {
+            horiz_small = UIA_SCROLL_SMALL_DEC
+            horiz_large = UIA_SCROLL_LARGE_DEC
+        } else if dir == "right" {
+            horiz_small = UIA_SCROLL_SMALL_INC
+            horiz_large = UIA_SCROLL_LARGE_INC
+        } else {
+            return DispatchOutcome { sent: false, via: "", error: .Some("NO_PATTERN"), uncertain: false }
+        }
+
+        let pat = uia_get_cached_pattern(el, UIA_PAT_SCROLL, uia_iid_scroll_pattern())
+        if pat == 0 {
+            return DispatchOutcome { sent: false, via: "", error: .Some("NO_PATTERN"), uncertain: false }
+        }
+
+        let steps = if scroll_amount <= 0 {
+            1
+        } else if scroll_amount > 50 {
+            50
+        } else {
+            scroll_amount
+        }
+
+        let large_calls = if steps >= 5 { steps / 5 } else { 0 }
+        let small_calls = if steps >= 5 { steps % 5 } else { steps }
+        let failed_hr: i32 = 0
+
+        let i: i32 = 0
+        while i < large_calls && failed_hr >= 0 {
+            failed_hr = uia_hr_2_i32(pat, 3, horiz_large, vert_large)
+            i += 1
+        }
+        let j: i32 = 0
+        while j < small_calls && failed_hr >= 0 {
+            failed_hr = uia_hr_2_i32(pat, 3, horiz_small, vert_small)
+            j += 1
+        }
+        com_release(pat)
+
+        if failed_hr < 0 {
+            return DispatchOutcome {
+                sent: true,
+                via: "ScrollPattern",
+                error: .Some(uia_format_hr("ScrollPattern.Scroll failed", failed_hr)),
+                uncertain: true,
+            }
+        }
+        return DispatchOutcome { sent: true, via: "ScrollPattern", error: .None, uncertain: false }
+    }
+
+    DispatchOutcome { sent: false, via: "", error: .Some("UNKNOWN_ACTION"), uncertain: false }
+}
+
+pub fn UiaClient.dispatch(
+    c: UiaClient,
+    hwnd: u64,
+    runtime_id: Vec<i32>,
+    action: str,
+    text: Option<str>,
+    press_pattern: Option<str>,
+    scroll_dir: Option<str>,
+    scroll_amount: i32,
+    expected_role: Option<str>,
+    expected_name: Option<str>,
+    expected_automation_id: Option<str>,
+    expected_enabled: Option<bool>,
+) -> DispatchOutcome needs { std.Unsafe, WinUser, WinOle, ComVtbl } {
+    if c.init_error is .Some(err_msg) {
+        return DispatchOutcome {
+            sent: false,
+            via: "",
+            error: .Some("UI Automation unavailable: $err_msg"),
+            uncertain: false,
+        }
+    }
+    if c.uia == 0 {
+        return DispatchOutcome { sent: false, via: "", error: .Some("UiaClient is closed"), uncertain: false }
+    }
+    if runtime_id.is_empty() {
+        return DispatchOutcome { sent: false, via: "", error: .Some("STALE_TARGET"), uncertain: false }
+    }
+
+    let (read, elements) = uia_collect(c, hwnd, 600, 25, true)
+    let matched_idx: Option<u64> = .None
+    for i in 0..read.nodes.len() {
+        if uia_node_matches(
+            read.nodes[i],
+            runtime_id,
+            expected_role,
+            expected_name,
+            expected_automation_id,
+            expected_enabled,
+        ) {
+            matched_idx = .Some(i)
+            break
+        }
+    }
+
+    let outcome = match matched_idx {
+        .Some(idx) => uia_dispatch_on_match(
+            read.nodes[idx],
+            elements[idx],
+            action,
+            text,
+            press_pattern,
+            scroll_dir,
+            scroll_amount,
+        ),
+        .None => DispatchOutcome { sent: false, via: "", error: .Some("STALE_TARGET"), uncertain: false },
+    }
+
+    uia_release_vec(elements)
+    outcome
+}
+
+// ============================================================================
+// Inline unit & live COM smoke tests
+// ============================================================================
+
+test "uia helpers handle rects, roles, hresult hex, and press routing" {
+    let ok_rect = uia_winrect_to_rect(WinRect { left: 10, top: 20, right: 110, bottom: 70 })
+    assert ok_rect == .Some(Rect { x: 10, y: 20, w: 100, h: 50 })
+    assert uia_winrect_to_rect(WinRect { left: 10, top: 20, right: 10, bottom: 70 }) is .None
+    assert uia_winrect_to_rect(WinRect { left: 50, top: 20, right: 10, bottom: 70 }) is .None
+    // Extreme coordinates must not overflow checked i32 subtraction
+    assert uia_winrect_to_rect(WinRect { left: -2_000_000_000, top: 0, right: 2_000_000_000, bottom: 10 }) is .None
+
+    assert uia_control_type_role(50000) == "Button"
+    assert uia_control_type_role(50002) == "CheckBox"
+    assert uia_control_type_role(50004) == "Edit"
+    assert uia_control_type_role(50037) == "TitleBar"
+    assert uia_control_type_role(99999) == "Unknown"
+
+    assert uia_format_hr("err", -2147467259) == "err (hr=0x80004005)"
+
+    let chk = UiaNode {
+        runtime_id: [42, 1],
+        control_type: 50002,
+        role: "CheckBox",
+        name: "Enable",
+        automation_id: "101",
+        class_name: "Button",
+        rect: Rect { x: 0, y: 0, w: 100, h: 24 },
+        enabled: true,
+        offscreen: false,
+        focusable: true,
+        focused: false,
+        password: false,
+        value: .None,
+        patterns: ["invoke", "toggle"],
+        toggle_state: .Some(0),
+        selected: .None,
+        expand_state: .None,
+        value_readonly: .None,
+        depth: 1,
+    }
+    assert uia_choose_press_pattern(chk) == .Some("toggle")
+    assert uia_node_matches(chk, [42, 1], .Some("CheckBox"), .Some("Enable"), .Some("101"), .Some(true))
+    assert !uia_node_matches(chk, [42, 1], .Some("Button"), .None, .None, .None)
+    assert !uia_node_matches(chk, [42, 1], .None, .Some("Other"), .None, .None)
+    assert !uia_node_matches(chk, [42, 1], .None, .None, .Some("999"), .None)
+    assert !uia_node_matches(chk, [42, 1], .None, .None, .None, .Some(false))
+}
+
+test "uia client init and close succeed cleanly on Windows" {
+    provide { std.Unsafe } {
+        provide { WinUser, WinKernel, WinOle, ComVtbl } {
+            let client = UiaClient.init()
+            assert client.init_error is .None
+            assert client.uia != 0
+            assert client.subtree_req != 0
+            assert client.elem_req != 0
+            assert client.walker != 0
+            let fg = WinUser.get_foreground_window()
+            if fg != 0 {
+                let read = client.read_window(fg, 200, 15)
+                assert read.scanned > 0
+            }
+            client.close()
+            assert client.uia == 0
+            assert client.subtree_req == 0
+            assert client.elem_req == 0
+            assert client.walker == 0
+            // Idempotent double-close
+            client.close()
+        }
+    }
+}
+
+test "uia client rejects invalid hwnd cleanly" {
+    provide { std.Unsafe } {
+        provide { WinAll } {
+            let client = UiaClient.init()
+            assert client.init_error is .None
+            let read = client.read_window(0, 100, 10)
+            assert !read.complete
+            assert read.nodes.is_empty()
+            assert read.error is .Some(_)
+            let out = client.dispatch(0, [42], "press", .None, .None, .None, 0, .None, .None, .None, .None)
+            assert !out.sent
+            assert out.error is .Some("STALE_TARGET")
+            let empty_rid = client.dispatch(0, [], "press", .None, .None, .None, 0, .None, .None, .None, .None)
+            assert !empty_rid.sent
+            assert empty_rid.error is .Some("STALE_TARGET")
+            client.close()
+        }
+    }
+}

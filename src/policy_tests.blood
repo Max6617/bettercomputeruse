@@ -1,0 +1,634 @@
+namespace bcu
+
+priv fn mk_node(
+    ref_id: str,
+    runtime_id: Vec<i32>,
+    role: str,
+    name: str,
+    value: Option<str>,
+    enabled: bool,
+    focused: bool,
+    password: bool,
+    states: Vec<str>,
+    actions: Vec<str>,
+    raw_value: Option<str>,
+) -> Node {
+    Node {
+        ref_id: ref_id.clone(),
+        local_id: 1,
+        runtime_id: runtime_id.clone(),
+        role: role.clone(),
+        name: name.clone(),
+        value: value.clone(),
+        rect: Rect { x: 10, y: 20, w: 100, h: 24 },
+        enabled,
+        focused,
+        password,
+        actions: actions.clone(),
+        states: states.clone(),
+        depth: 1,
+        raw_value: raw_value.clone(),
+    }
+}
+
+priv fn mk_edit(ref_id: str, value: Option<str>) -> Node {
+    mk_node(ref_id, [1, 2], "Edit", "Name box", value, true, false, false, [], ["set-value", "focus"], .None)
+}
+
+priv fn mk_uia(
+    role: str,
+    patterns: Vec<str>,
+    toggle_state: Option<i32>,
+    selected: Option<bool>,
+    expand_state: Option<i32>,
+) -> UiaNode {
+    UiaNode {
+        runtime_id: [7, 8],
+        control_type: 50000,
+        role: role.clone(),
+        name: "Control",
+        automation_id: "",
+        class_name: "",
+        rect: Rect { x: 0, y: 0, w: 20, h: 20 },
+        enabled: true,
+        offscreen: false,
+        focusable: true,
+        focused: false,
+        password: false,
+        value: .None,
+        patterns: patterns.clone(),
+        toggle_state,
+        selected,
+        expand_state,
+        value_readonly: .None,
+        depth: 1,
+    }
+}
+
+priv fn expect_bad_args(raw_json: str) -> bool {
+    try {
+        let _ = normalize_expect_json(raw_json)?
+        false
+    } catch {
+        HarnessError { code, .. } => code == "BAD_ARGS"
+    }
+}
+
+priv fn expect_loop_blocked(w: Watchdog, key: str, sig: str) -> bool {
+    try {
+        w.check(key, sig)?
+        false
+    } catch {
+        HarnessError { code, hint, .. } => code == "LOOP_BLOCKED" && hint.is_some()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// normalize_expect_json & claims_to_json
+
+test "policy normalize accepts null, empty array, and every canonical claim form" {
+    assert normalize_expect_json("null")?.is_empty()
+    assert normalize_expect_json("[]")?.is_empty()
+
+    let canonical_json = """
+        [
+            {"value":{"ref":"e2","equals":"Northwind"}},
+            {"checked":{"ref":"e3","equals":true}},
+            {"selected":{"ref":"e3","equals":false}},
+            {"expanded":{"ref":"e3","equals":true}},
+            {"focused":{"ref":"e3","equals":true}},
+            {"enabled":{"ref":"e3","equals":false}},
+            {"appears":{"role":"Text","name":"Saved"}},
+            {"appears":{"name":"Saved"}},
+            {"gone":{"ref":"e2"}},
+            {"title":{"contains":"Saved"}},
+            {"title":{"equals":"Exact title"}},
+            {"closed":true}
+        ]
+        """
+    let parsed = normalize_expect_json(canonical_json)?
+    assert parsed.len() == 12
+    assert parsed[0] == ClaimKind.Value { ref_id: "e2", equals: "Northwind" }
+    assert parsed[1] == ClaimKind.Checked { ref_id: "e3", equals: true }
+    assert parsed[2] == ClaimKind.Selected { ref_id: "e3", equals: false }
+    assert parsed[3] == ClaimKind.Expanded { ref_id: "e3", equals: true }
+    assert parsed[4] == ClaimKind.Focused { ref_id: "e3", equals: true }
+    assert parsed[5] == ClaimKind.Enabled { ref_id: "e3", equals: false }
+    assert parsed[6] == ClaimKind.Appears { role: .Some("Text"), name: "Saved" }
+    assert parsed[7] == ClaimKind.Appears { role: .None, name: "Saved" }
+    assert parsed[8] == ClaimKind.Gone { ref_id: "e2" }
+    assert parsed[9] == ClaimKind.TitleContains { text: "Saved" }
+    assert parsed[10] == ClaimKind.TitleEquals { text: "Exact title" }
+    assert parsed[11] == ClaimKind.Closed
+
+    // Round-trip through claims_to_json
+    let serialized = claims_to_json(parsed)
+    let roundtrip = normalize_expect_json(serialized)?
+    assert roundtrip == parsed
+}
+
+test "policy normalize accepts all shorthand forms and preserves string spacing" {
+    assert normalize_expect_json(r#"{"of":"e2","value":" padded "}"#)? == [ClaimKind.Value { ref_id: "e2", equals: " padded " }]
+    assert normalize_expect_json(r#"{"of":"e3","checked":true}"#)? == [ClaimKind.Checked { ref_id: "e3", equals: true }]
+    assert normalize_expect_json(r#"{"of":"e3","selected":false}"#)? == [ClaimKind.Selected { ref_id: "e3", equals: false }]
+    assert normalize_expect_json(r#"{"of":"e3","expanded":true}"#)? == [ClaimKind.Expanded { ref_id: "e3", equals: true }]
+    assert normalize_expect_json(r#"{"of":"e3","focused":false}"#)? == [ClaimKind.Focused { ref_id: "e3", equals: false }]
+    assert normalize_expect_json(r#"{"of":"e3","enabled":true}"#)? == [ClaimKind.Enabled { ref_id: "e3", equals: true }]
+    assert normalize_expect_json(r#"{"of":"e2","absent":true}"#)? == [ClaimKind.Gone { ref_id: "e2" }]
+    assert normalize_expect_json(r#"{"title":"Saved"}"#)? == [ClaimKind.TitleContains { text: "Saved" }]
+    assert normalize_expect_json(r#"{"title":{"equals":"  Exact title  "}}"#)? == [ClaimKind.TitleEquals { text: "  Exact title  " }]
+    // JSON-escaped keys and values
+    assert normalize_expect_json(r#"{"\u006ff":"e2","value":"line1\nline2\t\"quoted\""}"#)? == [ClaimKind.Value { ref_id: "e2", equals: "line1\nline2\t\"quoted\"" }]
+}
+
+test "policy normalize rejects malformed JSON, unknown keys, wrong types, and empty strings" {
+    let bad_inputs: Vec<str> = [
+        "",
+        "{",
+        r#"{"closed":true} {"closed":true}"#,
+        r#""closed""#,
+        "7",
+        "true",
+        r#"[{"closed":true}, "not an object"]"#,
+        "[[]]",
+        "{}",
+        r#"{"nope":true}"#,
+        r#"{"closed":false}"#,
+        r#"{"closed":"true"}"#,
+        r#"{"closed":1}"#,
+        r#"{"closed":true,"gone":{"ref":"e2"}}"#,
+        r#"{"closed":true,"extra":1}"#,
+        r#"{"of":"e2"}"#,
+        r#"{"of":"e2","value":"x","checked":true}"#,
+        r#"{"of":"e2","absent":true,"value":"x"}"#,
+        r#"{"of":"e2","value":"x","extra":1}"#,
+        r#"{"of":"e2","title":"x"}"#,
+        r#"{"of":"e2","gone":true}"#,
+        r#"{"of":1,"value":"x"}"#,
+        r#"{"of":"","value":"x"}"#,
+        r#"{"of":"   ","value":"x"}"#,
+        r#"{"of":"e2","value":""}"#,
+        r#"{"of":"e2","value":"   "}"#,
+        r#"{"of":"e2","value":1}"#,
+        r#"{"of":"e2","value":true}"#,
+        r#"{"of":"e2","checked":1}"#,
+        r#"{"of":"e2","checked":"true"}"#,
+        r#"{"of":"e2","selected":null}"#,
+        r#"{"of":"e2","absent":false}"#,
+        r#"{"of":"e2","absent":1}"#,
+        r#"{"value":"not an object"}"#,
+        r#"{"value":{}}"#,
+        r#"{"value":{"ref":"e2"}}"#,
+        r#"{"value":{"equals":"x"}}"#,
+        r#"{"value":{"ref":"","equals":"x"}}"#,
+        r#"{"value":{"ref":"e2","equals":""}}"#,
+        r#"{"value":{"ref":"e2","equals":"   "}}"#,
+        r#"{"value":{"ref":"e2","equals":false}}"#,
+        r#"{"value":{"ref":"e2","equals":"x","extra":1}}"#,
+        r#"{"checked":{"ref":"e2","equals":1}}"#,
+        r#"{"checked":{"ref":"e2","equals":true,"extra":1}}"#,
+        r#"{"appears":"Saved"}"#,
+        r#"{"appears":{}}"#,
+        r#"{"appears":{"name":""}}"#,
+        r#"{"appears":{"name":"   "}}"#,
+        r#"{"appears":{"name":"\u0001"}}"#,
+        r#"{"appears":{"role":"Text"}}"#,
+        r#"{"appears":{"role":"","name":"Saved"}}"#,
+        r#"{"appears":{"role":"   ","name":"Saved"}}"#,
+        r#"{"appears":{"name":"Saved","extra":1}}"#,
+        r#"{"gone":{}}"#,
+        r#"{"gone":{"ref":""}}"#,
+        r#"{"gone":{"ref":"e2","extra":1}}"#,
+        r#"{"gone":"e2"}"#,
+        r#"{"title":""}"#,
+        r#"{"title":"   "}"#,
+        r#"{"title":1}"#,
+        r#"{"title":{}}"#,
+        r#"{"title":{"contains":""}}"#,
+        r#"{"title":{"equals":"   "}}"#,
+        r#"{"title":{"contains":"x","equals":"x"}}"#,
+        r#"{"title":{"contains":"x","extra":1}}"#,
+        r#"{"title":{"unknown":"x"}}"#,
+        r#"{"of":"e2","of":"e3","checked":true}"#,
+    ]
+    for raw in bad_inputs {
+        assert expect_bad_args(raw)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// claim_is_state_on_ref & claim_referenced_refs (Red-Team Finding 4)
+
+test "policy claim_is_state_on_ref and claim_referenced_refs" {
+    assert claim_is_state_on_ref(ClaimKind.Value { ref_id: "e2", equals: "x" }, "e2")
+    assert !claim_is_state_on_ref(ClaimKind.Value { ref_id: "e2", equals: "x" }, "e3")
+    assert claim_is_state_on_ref(ClaimKind.Checked { ref_id: "e2", equals: true }, "e2")
+    assert claim_is_state_on_ref(ClaimKind.Selected { ref_id: "e2", equals: true }, "e2")
+    assert claim_is_state_on_ref(ClaimKind.Expanded { ref_id: "e2", equals: true }, "e2")
+    assert claim_is_state_on_ref(ClaimKind.Focused { ref_id: "e2", equals: true }, "e2")
+    assert claim_is_state_on_ref(ClaimKind.Enabled { ref_id: "e2", equals: true }, "e2")
+    // Red-team finding 4: appears, title, gone, closed must NEVER qualify for ALREADY skip.
+    assert !claim_is_state_on_ref(ClaimKind.Appears { role: .None, name: "Saved" }, "e2")
+    assert !claim_is_state_on_ref(ClaimKind.Gone { ref_id: "e2" }, "e2")
+    assert !claim_is_state_on_ref(ClaimKind.TitleContains { text: "Saved" }, "e2")
+    assert !claim_is_state_on_ref(ClaimKind.TitleEquals { text: "Saved" }, "e2")
+    assert !claim_is_state_on_ref(ClaimKind.Closed, "e2")
+
+    let claims = normalize_expect_json(r#"[{"of":"e2","checked":true},{"of":"e2","enabled":true},{"gone":{"ref":"e5"}},{"appears":{"name":"Saved"}},{"title":"T"},{"closed":true}]"#)?
+    assert claim_referenced_refs(claims) == ["e2", "e5"]
+}
+
+// ---------------------------------------------------------------------------
+// evaluate_claims (tri-valued logic + Red-Team Finding 7)
+
+test "policy evaluate_claims covers all claim kinds and tri-valued AND logic" {
+    let n2 = mk_node("e2", [1, 2], "Edit", "Name box", .Some("Northwind"), true, true, false, [], ["set-value"], .None)
+    let n3 = mk_node("e3", [1, 3], "CheckBox", "  Saved\n", .None, true, false, false, ["checked", "selected", "expanded"], ["toggle"], .None)
+    let n4 = mk_node("e4", [1, 4], "Edit", "Other", .Some("Other"), true, false, false, ["indeterminate"], [], .None)
+    let nodes: Vec<Node> = [n2, n3, n4]
+
+    let all_true = normalize_expect_json(r#"[
+        {"of":"e2","value":"Northwind"},
+        {"of":"e2","enabled":true},
+        {"of":"e2","focused":true},
+        {"of":"e3","checked":true},
+        {"of":"e3","selected":true},
+        {"of":"e3","expanded":true},
+        {"appears":{"role":"checkBox","name":"Saved"}},
+        {"title":"Saved"}
+    ]"#)?
+    assert evaluate_claims(all_true, nodes, "Saved", true, true) == TriBool.True
+    assert evaluate_claims([], nodes, "Saved", true, true) == TriBool.True
+
+    // Tri-valued AND: True & Unknown => Unknown; Unknown & False => False; True & False & Unknown => False.
+    let c_true = ClaimKind.Value { ref_id: "e2", equals: "Northwind" }
+    let c_unknown = ClaimKind.Value { ref_id: "missing", equals: "x" }
+    let c_false = ClaimKind.Value { ref_id: "e4", equals: "Northwind" }
+    let c_indet = ClaimKind.Checked { ref_id: "e4", equals: true }
+    assert evaluate_claims([c_true.clone(), c_unknown.clone()], nodes, "T", true, true) == TriBool.Unknown
+    assert evaluate_claims([c_unknown.clone(), c_true.clone()], nodes, "T", true, true) == TriBool.Unknown
+    assert evaluate_claims([c_true.clone(), c_false.clone(), c_unknown.clone()], nodes, "T", true, true) == TriBool.False
+    assert evaluate_claims([c_unknown.clone(), c_false.clone()], nodes, "T", true, true) == TriBool.False
+    assert evaluate_claims([c_indet.clone(), c_true.clone()], nodes, "T", true, true) == TriBool.Unknown
+    assert evaluate_claims([c_indet.clone(), c_false.clone()], nodes, "T", true, true) == TriBool.False
+}
+
+test "policy evaluate_claims red-team finding 7: raw_value, password secrecy, and incomplete reads" {
+    // Untruncated / unstripped raw_value is used for value verification.
+    let padded = mk_node("e2", [1, 2], "Edit", "Box", .Some("abc"), true, false, false, [], [], .Some("  abc  "))
+    assert evaluate_claims([ClaimKind.Value { ref_id: "e2", equals: "  abc  " }], [padded.clone()], "T", true, true) == TriBool.True
+    assert evaluate_claims([ClaimKind.Value { ref_id: "e2", equals: "abc" }], [padded], "T", true, true) == TriBool.False
+
+    // Password value must NEVER be read or confirmed.
+    let secret = mk_node("e3", [1, 3], "Edit", "Password", .Some("s3cr3t"), true, false, true, [], [], .Some("s3cr3t"))
+    assert evaluate_claims([ClaimKind.Value { ref_id: "e3", equals: "s3cr3t" }], [secret.clone()], "T", true, true) == TriBool.Unknown
+    assert evaluate_claims([ClaimKind.Value { ref_id: "e3", equals: "wrong" }], [secret], "T", true, true) == TriBool.Unknown
+
+    // Partial read (complete == false): positive appears/present gone are conclusive; negative appears/absent gone are Unknown.
+    let saved_node = mk_node("e5", [1, 5], "Text", "Saved", .None, true, false, false, [], [], .None)
+    let appears_saved: Vec<ClaimKind> = [ClaimKind.Appears { role: .None, name: "Saved" }]
+    assert evaluate_claims(appears_saved, [saved_node.clone()], "T", true, false) == TriBool.True
+    assert evaluate_claims(appears_saved, [], "T", true, false) == TriBool.Unknown
+    assert evaluate_claims(appears_saved, [], "T", true, true) == TriBool.False
+    assert evaluate_claims(appears_saved, [], "T", false, false) == TriBool.False
+
+    let gone_e5: Vec<ClaimKind> = [ClaimKind.Gone { ref_id: "e5" }]
+    assert evaluate_claims(gone_e5, [saved_node], "T", true, false) == TriBool.False
+    assert evaluate_claims(gone_e5, [], "T", true, false) == TriBool.Unknown
+    assert evaluate_claims(gone_e5, [], "T", true, true) == TriBool.True
+
+    // Closed ignores complete flag
+    assert evaluate_claims([ClaimKind.Closed], [], "T", false, false) == TriBool.True
+    assert evaluate_claims([ClaimKind.Closed], [], "T", true, true) == TriBool.False
+
+    // Title matching is exact and untrimmed
+    let title = "  Saved\nfile  "
+    assert evaluate_claims([ClaimKind.TitleContains { text: "Saved\nfile" }], [], title, true, true) == TriBool.True
+    assert evaluate_claims([ClaimKind.TitleContains { text: "Saved file" }], [], title, true, true) == TriBool.False
+    assert evaluate_claims([ClaimKind.TitleEquals { text: "  Saved\nfile  " }], [], title, true, true) == TriBool.True
+    assert evaluate_claims([ClaimKind.TitleEquals { text: "Saved\nfile" }], [], title, true, true) == TriBool.False
+
+    // Empty string value matches empty set claim; None value is Unknown
+    let empty_val = mk_node("e2", [1, 2], "Edit", "Box", .Some(""), true, false, false, [], [], .Some(""))
+    let no_val = mk_node("e2", [1, 2], "Edit", "Box", .None, true, false, false, [], [], .None)
+    assert evaluate_claims([ClaimKind.Value { ref_id: "e2", equals: "" }], [empty_val], "T", true, true) == TriBool.True
+    assert evaluate_claims([ClaimKind.Value { ref_id: "e2", equals: "" }], [no_val], "T", true, true) == TriBool.Unknown
+}
+
+test "policy evaluate_claims state tokens for checked, selected, expanded" {
+    let leaf = mk_node("e3", [1, 3], "TreeItem", "Item", .None, true, false, false, ["leaf"], [], .None)
+    assert evaluate_claims([ClaimKind.Expanded { ref_id: "e3", equals: false }], [leaf.clone()], "T", true, true) == TriBool.True
+    assert evaluate_claims([ClaimKind.Expanded { ref_id: "e3", equals: true }], [leaf], "T", true, true) == TriBool.False
+
+    let partial = mk_node("e3", [1, 3], "TreeItem", "Item", .None, true, false, false, ["partially-expanded"], [], .None)
+    assert evaluate_claims([ClaimKind.Expanded { ref_id: "e3", equals: false }], [partial], "T", true, true) == TriBool.Unknown
+
+    let conflict = mk_node("e3", [1, 3], "CheckBox", "Box", .None, true, false, false, ["checked", "unchecked"], [], .None)
+    assert evaluate_claims([ClaimKind.Checked { ref_id: "e3", equals: true }], [conflict], "T", true, true) == TriBool.Unknown
+
+    let not_sel = mk_node("e3", [1, 3], "TabItem", "Tab", .None, true, false, false, ["not-selected"], [], .None)
+    assert evaluate_claims([ClaimKind.Selected { ref_id: "e3", equals: false }], [not_sel.clone()], "T", true, true) == TriBool.True
+    assert evaluate_claims([ClaimKind.Selected { ref_id: "e3", equals: true }], [not_sel], "T", true, true) == TriBool.False
+}
+
+// ---------------------------------------------------------------------------
+// choose_press_pattern & derive_default_claims
+
+test "policy choose_press_pattern priority ordering" {
+    assert choose_press_pattern(mk_uia("CheckBox", ["invoke", "select", "expand", "toggle"], .Some(0), .None, .Some(0))) == .Some("toggle")
+    assert choose_press_pattern(mk_uia("RadioButton", ["invoke", "toggle", "expand", "select"], .Some(0), .None, .Some(0))) == .Some("select")
+    assert choose_press_pattern(mk_uia("TabItem", ["invoke", "select"], .None, .None, .None)) == .Some("select")
+    assert choose_press_pattern(mk_uia("Button", ["invoke", "expand"], .None, .None, .Some(0))) == .Some("expand")
+    assert choose_press_pattern(mk_uia("Button", ["invoke", "expand"], .None, .None, .Some(2))) == .Some("expand")
+    assert choose_press_pattern(mk_uia("Button", ["invoke", "expand"], .None, .None, .Some(1))) == .Some("collapse")
+    assert choose_press_pattern(mk_uia("Button", ["invoke", "expand"], .None, .None, .Some(3))) == .Some("invoke")
+    assert choose_press_pattern(mk_uia("Button", ["invoke", "select", "toggle"], .None, .None, .None)) == .Some("invoke")
+    assert choose_press_pattern(mk_uia("Button", ["select", "toggle", "expand"], .None, .None, .None)) == .Some("toggle")
+    assert choose_press_pattern(mk_uia("Button", ["expand", "select"], .None, .None, .None)) == .Some("select")
+    assert choose_press_pattern(mk_uia("Button", ["expand"], .None, .None, .Some(3))) == .Some("expand")
+    assert choose_press_pattern(mk_uia("CheckBox", ["value", "range"], .Some(0), .None, .None)) == .None
+    assert choose_press_pattern(mk_uia("Button", [], .None, .None, .None)) == .None
+}
+
+test "policy derive_default_claims for set and press" {
+    let edit = mk_edit("e2", .Some("Old"))
+    assert derive_default_claims("set", .Some(edit.clone()), .None, .Some("Northwind")) == .Some([ClaimKind.Value { ref_id: "e2", equals: "Northwind" }])
+    assert derive_default_claims("set", .Some(edit.clone()), .None, .Some("")) == .Some([ClaimKind.Value { ref_id: "e2", equals: "" }])
+    assert derive_default_claims("set", .Some(edit), .None, .None) == .None
+    let pw = mk_node("e2", [1, 2], "Edit", "PW", .None, true, false, true, [], [], .None)
+    assert derive_default_claims("set", .Some(pw), .None, .Some("secret")) == .None
+
+    let chk = mk_node("e3", [1, 3], "CheckBox", "Box", .None, true, false, false, ["checked"], ["toggle"], .None)
+    assert derive_default_claims("press", .Some(chk.clone()), .Some("toggle"), .None) == .Some([ClaimKind.Checked { ref_id: "e3", equals: false }])
+    let unchk = mk_node("e3", [1, 3], "CheckBox", "Box", .None, true, false, false, ["unchecked"], ["toggle"], .None)
+    assert derive_default_claims("press", .Some(unchk), .Some("toggle"), .None) == .Some([ClaimKind.Checked { ref_id: "e3", equals: true }])
+    let indet = mk_node("e3", [1, 3], "CheckBox", "Box", .None, true, false, false, ["indeterminate"], ["toggle"], .None)
+    assert derive_default_claims("press", .Some(indet), .Some("toggle"), .None) == .None
+
+    let tab = mk_node("e4", [1, 4], "TabItem", "Tab", .None, true, false, false, ["not-selected"], ["select"], .None)
+    assert derive_default_claims("press", .Some(tab), .Some("select"), .None) == .Some([ClaimKind.Selected { ref_id: "e4", equals: true }])
+
+    let leaf = mk_node("e5", [1, 5], "TreeItem", "Leaf", .None, true, false, false, ["leaf"], ["expand"], .None)
+    assert derive_default_claims("press", .Some(leaf.clone()), .Some("expand"), .None) == .None
+    assert derive_default_claims("press", .Some(leaf), .Some("collapse"), .None) == .Some([ClaimKind.Expanded { ref_id: "e5", equals: false }])
+
+    assert derive_default_claims("press", .Some(chk.clone()), .Some("invoke"), .None) == .None
+    assert derive_default_claims("click", .Some(chk), .Some("toggle"), .None) == .None
+}
+
+// ---------------------------------------------------------------------------
+// state_signature (Red-Team Finding 6 + password secrecy + sorted states)
+
+test "policy state_signature is deterministic, omits ref_id/focused, hides passwords, and sorts states" {
+    let n1 = mk_node("e2", [1, 2], "Edit", "Saved\n", .Some("Val"), true, false, false, ["checked", "enabled"], ["a"], .Some("Val"))
+    let n1_rebound = Node {
+        ref_id: "e99",
+        local_id: 999,
+        depth: 12,
+        focused: true,
+        actions: ["different"],
+        states: ["enabled", "checked"],
+        name: "Saved",
+        ..n1.clone()
+    }
+    let sig1 = state_signature([n1.clone()], "Title", true, "")
+    assert sig1.len() == 64
+    assert sig1 == state_signature([n1_rebound], "Title", true, "")
+
+    // Semantic changes alter signature
+    let n1_val2 = Node { raw_value: .Some("Val2"), ..n1.clone() }
+    assert sig1 != state_signature([n1_val2], "Title", true, "")
+    assert sig1 != state_signature([n1.clone()], "Other", true, "")
+    assert sig1 != state_signature([n1.clone()], "Title", false, "")
+    assert sig1 != state_signature([n1], "Title", true, "peer-a")
+
+    // Password value never leaks into signature, but password flag is semantic
+    let pw1 = mk_node("e2", [1, 2], "Edit", "PW", .Some("SECRET-1"), true, false, true, [], [], .Some("SECRET-1"))
+    let pw2 = mk_node("e2", [1, 2], "Edit", "PW", .Some("SECRET-2"), true, false, true, [], [], .Some("SECRET-2"))
+    let clear = mk_node("e2", [1, 2], "Edit", "PW", .Some("SECRET-1"), true, false, false, [], [], .Some("SECRET-1"))
+    assert state_signature([pw1.clone()], "T", true, "") == state_signature([pw2], "T", true, "")
+    assert state_signature([pw1], "T", true, "") != state_signature([clear], "T", true, "")
+
+    // Byte-for-byte golden parity with Python policy.state_signature
+    let py_node = mk_node("e2", [1, 2], "Edit", "Name box", .Some("Northwind"), true, false, false, ["checked"], ["set-value", "focus"], .None)
+    assert state_signature([py_node], "Title", true, "") == "2c9d1e5d8f132470984c22efe450c0808229ee7d3d09a881571b6b65bebec1d1"
+}
+
+// ---------------------------------------------------------------------------
+// diff_nodes
+
+test "policy diff_nodes matches runtime_id+role, orders fields, and never leaks password values" {
+    let old = mk_node("e2", [4, 5], "Edit", "Old", .Some("OldVal"), true, false, false, ["unchecked"], ["a"], .None)
+    let new_same_id = Node {
+        ref_id: "e9",
+        value: .Some("NewVal"),
+        states: ["checked"],
+        enabled: false,
+        ..old.clone()
+    }
+    let delta = diff_nodes(.Some([old.clone()]), [new_same_id])
+    assert delta.added.is_empty()
+    assert delta.removed.is_empty()
+    assert delta.changed == [NodeChange { ref_id: "e9", fields: ["value", "enabled", "states"], value: .Some("NewVal") }]
+
+    // Role change with same runtime_id is remove + add
+    let role_swap = Node { ref_id: "e3", role: "Button", ..old.clone() }
+    let d_swap = diff_nodes(.Some([old.clone()]), [role_swap])
+    assert d_swap.removed == ["e2"]
+    assert d_swap.added.len() == 1
+    assert d_swap.changed.is_empty()
+
+    // Fallback to ref_id when runtime_id is empty
+    let no_rid_old = mk_node("e2", [], "Edit", "Box", .Some("A"), true, false, false, [], [], .None)
+    let no_rid_new = mk_node("e2", [], "Edit", "Box", .Some("B"), true, false, false, [], [], .None)
+    let d_rid = diff_nodes(.Some([no_rid_old]), [no_rid_new])
+    assert d_rid.changed == [NodeChange { ref_id: "e2", fields: ["value"], value: .Some("B") }]
+
+    // Password value transition must NOT expose secret in NodeChange.value or added Node
+    let secret = Node { value: .Some("TOP-SECRET"), raw_value: .Some("TOP-SECRET"), password: true, ..old.clone() }
+    let d_sec = diff_nodes(.Some([old]), [secret.clone()])
+    assert d_sec.changed == [NodeChange { ref_id: "e2", fields: ["value", "password"], value: .None }]
+
+    let secret2 = Node { value: .Some("OTHER-SECRET"), raw_value: .Some("OTHER-SECRET"), ..secret.clone() }
+    let d_sec_same = diff_nodes(.Some([secret.clone()]), [secret2])
+    assert d_sec_same.added.is_empty() && d_sec_same.removed.is_empty() && d_sec_same.changed.is_empty()
+
+    let d_add_sec = diff_nodes(.None, [secret])
+    assert d_add_sec.added.len() == 1
+    assert d_add_sec.added[0].password
+    assert d_add_sec.added[0].value.is_none()
+    assert d_add_sec.added[0].raw_value.is_none()
+
+    // Cleared value reports field "value" with value == .None
+    let had_val = mk_edit("e2", .Some("New"))
+    let cleared_val = mk_edit("e2", .None)
+    let d_clr = diff_nodes(.Some([had_val]), [cleared_val])
+    assert d_clr.changed == [NodeChange { ref_id: "e2", fields: ["value"], value: .None }]
+
+    // Duplicate identity FIFO matching
+    let dup1 = mk_node("e1", [9, 9], "Button", "First", .None, true, false, false, [], [], .None)
+    let dup2 = mk_node("e2", [9, 9], "Button", "Second", .None, true, false, false, [], [], .None)
+    let dup1_after = mk_node("e10", [9, 9], "Button", "First", .None, true, false, false, [], [], .None)
+    let d_dup = diff_nodes(.Some([dup1, dup2]), [dup1_after])
+    assert d_dup.added.is_empty()
+    assert d_dup.changed.is_empty()
+    assert d_dup.removed == ["e2"]
+}
+
+// ---------------------------------------------------------------------------
+// filter_nodes
+
+test "policy filter_nodes filters by role, name, value, actionable, max_nodes, and skips passwords" {
+    let n1 = mk_node("e1", [1], "Button", "Save File", .None, true, false, false, [], ["invoke"], .None)
+    let n2 = mk_node("e2", [2], "Edit", "Username", .Some("Alice"), true, false, false, [], ["set-value"], .Some("Alice"))
+    let n3 = mk_node("e3", [3], "Edit", "Password", .Some("AliceSecret"), true, false, true, [], ["set-value"], .Some("AliceSecret"))
+    let n4 = mk_node("e4", [4], "Text", "Save status", .Some("Saved"), true, false, false, [], [], .None)
+    let all: Vec<Node> = [n1, n2, n3, n4]
+
+    let by_role = filter_nodes(all, LookFilter { role: .Some("edit") })
+    assert by_role.len() == 2 && by_role[0].ref_id == "e2" && by_role[1].ref_id == "e3"
+
+    let by_name = filter_nodes(all, LookFilter { name_contains: .Some("SAVE") })
+    assert by_name.len() == 2 && by_name[0].ref_id == "e1" && by_name[1].ref_id == "e4"
+
+    // value_contains must NEVER match password field!
+    let by_val = filter_nodes(all, LookFilter { value_contains: .Some("alice") })
+    assert by_val.len() == 1 && by_val[0].ref_id == "e2"
+
+    let actionable = filter_nodes(all, LookFilter { actionable_only: true })
+    assert actionable.len() == 3
+
+    let capped = filter_nodes(all, LookFilter { max_nodes: .Some(2) })
+    assert capped.len() == 2 && capped[0].ref_id == "e1" && capped[1].ref_id == "e2"
+
+    let combined = filter_nodes(all, LookFilter { name_contains: .Some("save"), actionable_only: true })
+    assert combined.len() == 1 && combined[0].ref_id == "e1"
+
+    // Default filter returns all; max_nodes=0 returns empty; whitespace role ignored
+    assert filter_nodes(all, LookFilter {}).len() == 4
+    assert filter_nodes(all, LookFilter { max_nodes: .Some(0) }).is_empty()
+    assert filter_nodes(all, LookFilter { role: .Some("   ") }).len() == 4
+
+    // value_contains matches untruncated raw_value
+    let long_node = mk_node("e9", [9], "Edit", "Bio", .Some("short…"), true, false, false, [], [], .Some("short prefix and unique-tail-token"))
+    assert filter_nodes([long_node], LookFilter { value_contains: .Some("UNIQUE-TAIL") }).len() == 1
+}
+
+// ---------------------------------------------------------------------------
+// Watchdog (Red-Team Finding 3 + oscillation)
+
+test "policy watchdog strikes, poison on ambiguous, already/closed preservation, and oscillation" {
+    let w = Watchdog.new(2, 8)
+    w.check("press:e3", "S0")?
+    let v1 = w.record("press:e3", "S0", "S0", "unchanged")
+    assert v1.strikes == 1 && !v1.blocked && !v1.oscillating && v1.hint.is_none()
+    w.check("press:e3", "S0")?
+
+    let v2 = w.record("press:e3", "S0", "S0", "unchanged")
+    assert v2.strikes == 2 && v2.blocked && !v2.oscillating && v2.hint.is_some()
+    assert expect_loop_blocked(w, "press:e3", "S0")
+    // Different baseline or different key is allowed
+    w.check("press:e3", "S1")?
+    w.check("press:e4", "S0")?
+
+    // Red-team finding 3: `already` and `closed` MUST NOT clear strikes or block
+    let v_already = w.record("press:e3", "S0", "S0", "already")
+    assert v_already.strikes == 2 && v_already.blocked
+    assert expect_loop_blocked(w, "press:e3", "S0")
+    let v_closed = w.record("press:e3", "S0", "S0", "closed")
+    assert v_closed.strikes == 2 && v_closed.blocked
+    assert expect_loop_blocked(w, "press:e3", "S0")
+
+    // `changed` clears ONLY its own key, not other keys
+    let _ = w.record("other", "B0", "B0", "unchanged")
+    let v_cleared = w.record("press:e3", "S0", "S1", "changed")
+    assert v_cleared.strikes == 0 && !v_cleared.blocked
+    w.check("press:e3", "S0")?
+    let v_other = w.record("other", "B0", "B1", "unchanged")
+    assert v_other.strikes == 2 && v_other.blocked
+
+    // Red-team finding 3: `ambiguous` poisons (key, baseline) until state changes
+    let w2 = Watchdog.new(2, 8)
+    let va = w2.record("submit", "S0", "IGNORED", "ambiguous")
+    assert va.strikes == 0 && !va.blocked
+    assert expect_loop_blocked(w2, "submit", "S0")
+    w2.check("submit", "S1")?
+    // `already` must not clear poison either
+    let _ = w2.record("submit", "S0", "S0", "already")
+    assert expect_loop_blocked(w2, "submit", "S0")
+    // `confirmed` clears poison for that key
+    let _ = w2.record("submit", "S0", "S1", "confirmed")
+    w2.check("submit", "S0")?
+
+    // Oscillation detection: A, B, A, B with A != B (ignoring already/ambiguous/closed)
+    let w3 = Watchdog.new(2, 4)
+    assert !w3.record("k", "S0", "A", "changed").oscillating
+    assert !w3.record("k", "A", "B", "changed").oscillating
+    assert !w3.record("k", "B", "AMB", "ambiguous").oscillating
+    assert !w3.record("k", "B", "A", "changed").oscillating
+    assert !w3.record("k", "A", "CLOSED", "closed").oscillating
+    let osc = w3.record("k", "A", "B", "changed")
+    assert osc.oscillating && !osc.blocked && osc.hint.is_some()
+
+    // Same state repeated 4x is NOT oscillating
+    let w4 = Watchdog.new(2, 8)
+    let _ = w4.record("k", "S0", "SAME", "changed")
+    let _ = w4.record("k", "S1", "SAME", "changed")
+    let _ = w4.record("k", "S2", "SAME", "changed")
+    assert !w4.record("k", "S3", "SAME", "changed").oscillating
+
+    // Reset clears everything
+    w3.reset()
+    w3.check("k", "B")?
+    assert !w3.record("k", "A", "B", "changed").oscillating
+}
+
+test "policy watchdog custom limits, baseline change, short history, and combined hint" {
+    // Custom strike_limit=3
+    let w = Watchdog.new(3, 8)
+    assert !w.record("k", "S0", "S0", "unchanged").blocked
+    assert !w.record("k", "S0", "S0", "unchanged").blocked
+    w.check("k", "S0")?
+    let v3 = w.record("k", "S0", "S0", "unchanged")
+    assert v3.strikes == 3 && v3.blocked && v3.hint.is_some()
+    assert expect_loop_blocked(w, "k", "S0")
+
+    // Baseline change resets strikes to 1
+    let w_base = Watchdog.new(2, 8)
+    assert w_base.record("k", "S0", "S0", "unchanged").strikes == 1
+    let v_new = w_base.record("k", "S1", "S1", "unchanged")
+    assert v_new.strikes == 1 && !v_new.blocked
+    w_base.check("k", "S1")?
+    w_base.check("k", "S0")?
+
+    // Ambiguous on a 1-strike key keeps strike count 1 and poisons baseline
+    let w_amb = Watchdog.new(2, 8)
+    assert w_amb.record("k", "S0", "A", "unchanged").strikes == 1
+    let v_amb = w_amb.record("k", "S0", "IGNORED", "ambiguous")
+    assert v_amb.strikes == 1 && !v_amb.blocked
+    assert expect_loop_blocked(w_amb, "k", "S0")
+    w_amb.check("k", "S1")?
+
+    // Short history (< 4) and zero history never report oscillating
+    let w_short = Watchdog.new(2, 3)
+    let _ = w_short.record("k", "x", "A", "changed")
+    let _ = w_short.record("k", "x", "B", "changed")
+    let _ = w_short.record("k", "x", "A", "changed")
+    assert !w_short.record("k", "x", "B", "changed").oscillating
+
+    let w_zero = Watchdog.new(0, 0)
+    assert !w_zero.record("k", "S0", "A", "unchanged").blocked
+    assert w_zero.record("k", "S0", "B", "unchanged").blocked
+    assert expect_loop_blocked(w_zero, "k", "S0")
+
+    // History stays bounded over many records and combined blocked+oscillating hint fires
+    let w_comb = Watchdog.new(2, 8)
+    for i in 0..20u64 {
+        let _ = w_comb.record("k", "S$i", "A$i", "changed")
+    }
+    let _ = w_comb.record("k", "S", "A", "changed")
+    let _ = w_comb.record("k", "A", "B", "changed")
+    let _ = w_comb.record("k", "B", "A", "unchanged")
+    let comb = w_comb.record("k", "B", "B", "unchanged")
+    assert comb.blocked && comb.oscillating && comb.hint.is_some()
+}

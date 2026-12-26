@@ -1,0 +1,686 @@
+/// Pure Blood executable entrypoint (`bcu.main`): ultra-fast stdio MCP JSON-RPC 2.0 server
+/// plus CLI utilities (`--version`, `--selftest`, `--bench-backend`).
+namespace bcu
+
+priv const MAIN_MAX_JSONRPC_LINE_BYTES: u64 = 16_777_216
+priv const MAIN_DEFAULT_MCP_PROTOCOL_VERSION: str = "2025-03-26"
+
+priv fn main_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn main_trim_ascii_bounds(bytes: [u8]) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi: u64 = bytes.len()
+    while lo < hi && main_is_ascii_ws(bytes[lo]) {
+        lo += 1
+    }
+    while hi > lo && main_is_ascii_ws(bytes[hi - 1]) {
+        hi -= 1
+    }
+    (lo, hi)
+}
+
+priv fn main_find_byte(bytes: [u8], needle: u8) -> Option<u64> {
+    let n = bytes.len()
+    for i in 0..n {
+        if bytes[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn main_parse_hex_u64(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 16 { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        acc = (acc << 4u64) | digit
+    }
+    .Some(acc)
+}
+
+priv fn main_parse_u64_arg(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    if s.starts_with("0x") || s.starts_with("0X") {
+        let rest: view str = s[2..]
+        return main_parse_hex_u64(rest)
+    }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+priv fn main_write_stdout_line(mut out_buf: std.bytes.Bytes, line: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    out_buf.clear()
+    out_buf.push_str(line)
+    out_buf.push_byte('\n')
+    std.sys.Stdio.write_out_or_broken_pipe(out_buf)?
+}
+
+priv fn main_write_stdout_text(text: str) -> u8 needs { std.sys.Stdio } {
+    let out_buf = std.bytes.Bytes.with_capacity(text.len() + 1)
+    try {
+        let _ = main_write_stdout_line(mut out_buf, text)?
+        0u8
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bcu: stdout write error ($path): ${kind.message()}")
+            1u8
+        }
+    }
+}
+
+/// Parse and dispatch one newline-delimited JSON-RPC 2.0 message.
+/// Returns `.None` for blank lines and notifications (which MUST NOT emit a reply).
+priv fn main_handle_jsonrpc_line(mut e: Engine, line: [u8]) -> Option<str> needs { std.Unsafe, WinAll, std.sys.Process } {
+    let (lo, hi) = main_trim_ascii_bounds(line)
+    if lo == hi { return .None }
+    let trimmed: [u8] = line[lo..hi]
+
+    // Strictly validate UTF-8 (zero-alloc) and ensure the line contains one complete RFC 8259 JSON value.
+    if !trimmed.is_valid_utf8() {
+        return .Some(mcp_jsonrpc_err("null", -32700, "Parse error"))
+    }
+    let valid = try {
+        let check_cur = std.json.Cursor.new(trimmed)
+        check_cur.skip_value()?
+        check_cur.at_end()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !valid {
+        return .Some(mcp_jsonrpc_err("null", -32700, "Parse error"))
+    }
+
+    let cur = std.json.Cursor.new(trimmed)
+    let root_kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Some(mcp_jsonrpc_err("null", -32700, "Parse error"))
+    }
+    if !(root_kind is .Object) {
+        return .Some(mcp_jsonrpc_err("null", -32600, "Invalid Request"))
+    }
+
+    // Extract raw `id` slice if present. Absent `id` marks a JSON-RPC notification.
+    let id_field = try {
+        cur.get_field("id")?
+    } catch {
+        std.json.Bad { .. } => return .Some(mcp_jsonrpc_err("null", -32700, "Parse error"))
+    }
+    let id_opt: Option<str> = match id_field {
+        .Some(id_cur) => {
+            let id_kind = try {
+                id_cur.kind()?
+            } catch {
+                std.json.Bad { .. } => return .Some(mcp_jsonrpc_err("null", -32700, "Parse error"))
+            }
+            if !(id_kind is .Str | .Number | .Null) {
+                return .Some(mcp_jsonrpc_err("null", -32600, "Invalid Request: invalid id"))
+            }
+            let id_str = try {
+                std.text.from_utf8_slice(id_cur.raw()?)?
+            } catch {
+                std.json.Bad { .. } => return .Some(mcp_jsonrpc_err("null", -32700, "Parse error"))
+                std.Malformed { .. } => return .Some(mcp_jsonrpc_err("null", -32700, "Parse error"))
+            }
+            .Some(id_str)
+        }
+        .None => .None
+    }
+
+    // Extract `method`.
+    let method_field = try {
+        cur.get_field("method")?
+    } catch {
+        std.json.Bad { .. } => return .Some(mcp_jsonrpc_err("null", -32700, "Parse error"))
+    }
+    let method: str = match method_field {
+        .Some(m_cur) => {
+            let m_opt: Option<str> = try {
+                if m_cur.kind()? is .Str {
+                    .Some(m_cur.as_str()?)
+                } else {
+                    .None
+                }
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            match m_opt {
+                .Some(s) => s
+                .None => {
+                    let err_id = id_opt ?? "null"
+                    return .Some(mcp_jsonrpc_err(err_id, -32600, "Invalid Request: method must be a string"))
+                }
+            }
+        }
+        .None => {
+            // Silently ignore incoming JSON-RPC responses (have result or error, no method).
+            let has_result = (cur.get_field("result") ?? .None).is_some()
+            let has_error = (cur.get_field("error") ?? .None).is_some()
+            if has_result || has_error {
+                return .None
+            }
+            let err_id = id_opt ?? "null"
+            return .Some(mcp_jsonrpc_err(err_id, -32600, "Invalid Request: missing method"))
+        }
+    }
+
+    // Notifications NEVER receive a reply.
+    if method == "notifications/initialized" || method == "notifications/cancelled" {
+        return .None
+    }
+    let .Some(id_raw) = id_opt else {
+        return .None
+    }
+
+    // Optional `params` cursor (`null` treated as absent).
+    let params_opt: Option<std.json.Cursor> = try {
+        match cur.get_field("params")? {
+            .Some(p_cur) => {
+                if p_cur.kind()? is .Null { .None } else { .Some(p_cur) }
+            }
+            .None => .None
+        }
+    } catch {
+        std.json.Bad { .. } => return .Some(mcp_jsonrpc_err(id_raw, -32602, "Invalid params"))
+    }
+
+    if method == "initialize" {
+        let ver: str = match params_opt {
+            .Some(p_cur) => {
+                try {
+                    if p_cur.kind()? is .Object {
+                        match p_cur.get_field("protocolVersion")? {
+                            .Some(v_cur) => {
+                                if v_cur.kind()? is .Str {
+                                    let s = v_cur.as_str()?
+                                    if s.is_empty() { MAIN_DEFAULT_MCP_PROTOCOL_VERSION } else { s }
+                                } else {
+                                    MAIN_DEFAULT_MCP_PROTOCOL_VERSION
+                                }
+                            }
+                            .None => MAIN_DEFAULT_MCP_PROTOCOL_VERSION
+                        }
+                    } else {
+                        MAIN_DEFAULT_MCP_PROTOCOL_VERSION
+                    }
+                } catch {
+                    std.json.Bad { .. } => MAIN_DEFAULT_MCP_PROTOCOL_VERSION
+                }
+            }
+            .None => MAIN_DEFAULT_MCP_PROTOCOL_VERSION
+        }
+        return .Some(mcp_jsonrpc_ok(id_raw, mcp_initialize_result(ver)))
+    }
+
+    if method == "ping" {
+        return .Some(mcp_jsonrpc_ok(id_raw, "{}"))
+    }
+
+    if method == "tools/list" {
+        return .Some(mcp_jsonrpc_ok(id_raw, mcp_tools_list_result()))
+    }
+
+    if method == "tools/call" {
+        let .Some(p_cur) = params_opt else {
+            return .Some(mcp_jsonrpc_err(id_raw, -32602, "Invalid params: missing params"))
+        }
+        let p_is_obj = try { p_cur.kind()? is .Object } catch { std.json.Bad { .. } => false }
+        if !p_is_obj {
+            return .Some(mcp_jsonrpc_err(id_raw, -32602, "Invalid params: params must be an object"))
+        }
+
+        let tool_name_opt: Option<str> = try {
+            match p_cur.get_field("name")? {
+                .Some(n_cur) => {
+                    if n_cur.kind()? is .Str {
+                        .Some(n_cur.as_str()?)
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let .Some(tool_name) = tool_name_opt else {
+            return .Some(mcp_jsonrpc_err(id_raw, -32602, "Invalid params: missing or invalid tool name"))
+        }
+        if tool_name.is_empty() {
+            return .Some(mcp_jsonrpc_err(id_raw, -32602, "Invalid params: tool name must not be empty"))
+        }
+
+        let args_raw: str = try {
+            match p_cur.get_field("arguments")? {
+                .Some(a_cur) => {
+                    let ak = a_cur.kind()?
+                    if ak is .Null {
+                        "{}"
+                    } else if ak is .Object {
+                        std.text.from_utf8_slice(a_cur.raw()?)?
+                    } else {
+                        return .Some(mcp_jsonrpc_err(id_raw, -32602, "Invalid params: arguments must be an object"))
+                    }
+                }
+                .None => "{}"
+            }
+        } catch {
+            std.json.Bad { .. } => return .Some(mcp_jsonrpc_err(id_raw, -32602, "Invalid params: malformed arguments"))
+            std.Malformed { .. } => return .Some(mcp_jsonrpc_err(id_raw, -32602, "Invalid params: invalid UTF-8 in arguments"))
+        }
+
+        let out = try {
+            e.dispatch_tool(tool_name, args_raw)?
+        } catch {
+            err => {
+                let err_json = format_error_json(err)
+                return .Some(mcp_jsonrpc_ok(id_raw, mcp_tool_content_result(err_json, .None, "image/png", true)))
+            }
+        }
+        return .Some(mcp_jsonrpc_ok(id_raw, mcp_tool_content_result(out.payload_json, out.image_png, out.mime, false)))
+    }
+
+    .Some(mcp_jsonrpc_err(id_raw, -32601, "Method not found"))
+}
+
+/// Run the newline-delimited JSON-RPC 2.0 stdio server loop until EOF or broken pipe.
+priv fn main_run_mcp_stdio(mut e: Engine) -> u8 needs { std.Unsafe, WinAll, std.sys.Stdio, std.sys.Process } {
+    let in_buf = std.bytes.Bytes.with_capacity(8192)
+    let out_buf = std.bytes.Bytes.with_capacity(8192)
+    let exit_code: u8 = 0u8
+    let done = false
+
+    while !done {
+        // Drain all complete newline-terminated lines currently buffered.
+        let draining = true
+        while draining {
+            match main_find_byte(in_buf, '\n') {
+                .Some(nl_pos) => {
+                    let line_end = if nl_pos > 0 && in_buf.view_of()[nl_pos - 1] == '\r' {
+                        nl_pos - 1
+                    } else {
+                        nl_pos
+                    }
+                    let resp_opt = main_handle_jsonrpc_line(mut e, in_buf.view_range(0, line_end))
+                    in_buf.consume(nl_pos + 1)
+                    if resp_opt is .Some(resp) {
+                        let wrote = try {
+                            main_write_stdout_line(mut out_buf, resp)?
+                        } catch {
+                            std.sys.IoError { kind, path } => {
+                                std.sys.Stdio.eprintln("bcu: stdout write error ($path): ${kind.message()}")
+                                exit_code = 1u8
+                                done = true
+                                draining = false
+                                false
+                            }
+                        }
+                        if !wrote {
+                            done = true
+                            draining = false
+                        }
+                    }
+                }
+                .None => {
+                    draining = false
+                }
+            }
+        }
+
+        if done { break }
+
+        if in_buf.len() > MAIN_MAX_JSONRPC_LINE_BYTES {
+            std.sys.Stdio.eprintln("bcu: incoming JSON-RPC frame exceeded maximum size")
+            exit_code = 1u8
+            break
+        }
+
+        // Read next chunk from stdin.
+        let n_read: u64 = try {
+            std.sys.Stdio.read_in(mut in_buf)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .BrokenPipe {
+                    0u64
+                } else {
+                    std.sys.Stdio.eprintln("bcu: stdin read error ($path): ${kind.message()}")
+                    exit_code = 1u8
+                    done = true
+                    0u64
+                }
+            }
+        }
+
+        if done { break }
+
+        if n_read == 0u64 {
+            // EOF: handle any remaining unterminated non-empty line, then exit cleanly.
+            if in_buf.len() > 0 {
+                let resp_opt = main_handle_jsonrpc_line(mut e, in_buf.view_of())
+                in_buf.clear()
+                if resp_opt is .Some(resp) {
+                    let _ = try {
+                        let _ = main_write_stdout_line(mut out_buf, resp)?
+                        true
+                    } catch {
+                        std.sys.IoError { kind, path } => {
+                            std.sys.Stdio.eprintln("bcu: stdout write error ($path): ${kind.message()}")
+                            exit_code = 1u8
+                            false
+                        }
+                    }
+                }
+            }
+            break
+        }
+    }
+
+    exit_code
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let args = std.os.args()
+
+    if args.len() > 0 {
+        let cmd = args[0]
+        if cmd == "--version" {
+            return main_write_stdout_text("bcu $VERSION")
+        }
+
+        if cmd == "--help" || cmd == "-h" {
+            std.sys.Stdio.eprintln("usage: bcu [--version | --selftest | --bench-backend <hwnd> <samples> <run_id>]")
+            return 0u8
+        }
+
+        if cmd == "--selftest" {
+            let allow_env = std.sys.Env.var("BCU_ALLOW_PROCESSES")
+            return provide { std.Unsafe } {
+                provide { WinAll } {
+                    let e = Engine.new(allow_env)
+                    let res = try { e.dispatch_tool("targets", "{}")? }
+                    e.close()
+                    match res {
+                        .Ok(_) => main_write_stdout_text("OK targets")
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("bcu: selftest failed [${err.code}]: ${err.message}")
+                            1u8
+                        }
+                    }
+                }
+            }
+        }
+
+        if cmd == "--bench-backend" {
+            if args.len() < 4 {
+                std.sys.Stdio.eprintln("usage: bcu --bench-backend <hwnd> <samples> <run_id>")
+                return 2u8
+            }
+            let .Some(hwnd) = main_parse_u64_arg(args[1]) else {
+                std.sys.Stdio.eprintln("bcu: invalid hwnd: ${args[1]}")
+                return 2u8
+            }
+            let .Some(samples) = main_parse_u64_arg(args[2]) else {
+                std.sys.Stdio.eprintln("bcu: invalid samples: ${args[2]}")
+                return 2u8
+            }
+            if samples == 0 {
+                std.sys.Stdio.eprintln("bcu: samples must be > 0")
+                return 2u8
+            }
+            let run_id = args[3].clone()
+            let allow_env = std.sys.Env.var("BCU_ALLOW_PROCESSES")
+            return provide { std.Unsafe } {
+                provide { WinAll } {
+                    let e = Engine.new(allow_env)
+                    let res = try { e.run_backend_bench(hwnd, samples, run_id)? }
+                    e.close()
+                    match res {
+                        .Ok(json_out) => main_write_stdout_text(json_out)
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("bcu: bench-backend failed [${err.code}]: ${err.message}")
+                            1u8
+                        }
+                    }
+                }
+            }
+        }
+
+        std.sys.Stdio.eprintln("bcu: unknown argument: $cmd")
+        return 2u8
+    }
+
+    // Default mode: MCP stdio JSON-RPC 2.0 server.
+    let allow_env = std.sys.Env.var("BCU_ALLOW_PROCESSES")
+    provide { std.Unsafe } {
+        provide { WinAll } {
+            let e = Engine.new(allow_env)
+            let rc = main_run_mcp_stdio(mut e)
+            e.close()
+            rc
+        }
+    }
+}
+
+test "main_parse_u64_arg parses decimal and hex" {
+    assert main_parse_u64_arg("12345") == .Some(12345u64)
+    assert main_parse_u64_arg(" 0 ") == .Some(0u64)
+    assert main_parse_u64_arg("0x1A2b") == .Some(6699u64)
+    assert main_parse_u64_arg("0XFF") == .Some(255u64)
+    assert main_parse_u64_arg("") == .None
+    assert main_parse_u64_arg("0x") == .None
+    assert main_parse_u64_arg("not-a-num") == .None
+    assert main_parse_u64_arg("-5") == .None
+}
+
+test "main_trim_ascii_bounds and main_find_byte handle CRLF and whitespace" {
+    let raw: [u8; 10] = b"  {\"a\":1}\r"
+    let (lo, hi) = main_trim_ascii_bounds(raw)
+    assert lo == 2u64
+    assert hi == 9u64
+    assert main_find_byte(b"abc\ndef", '\n') == .Some(3u64)
+    assert main_find_byte(b"abcdef", '\n') == .None
+}
+
+test "main --version writes exact version line to stdout" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.push_arg("--version")
+            let rc = main()
+            assert rc == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out == "bcu 2.0.0-blood\n"
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert err.is_empty()
+        }
+    }
+}
+
+test "mcp stdio framing handles initialize, notifications, ping, tools/list, tools/call, errors, CRLF, and EOF" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let input = std.bytes.Bytes.with_capacity(1024)
+            // 1. initialize with CRLF
+            input.push_str("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\r\n")
+            // 2. blank line (must be ignored)
+            input.push_str("   \r\n")
+            // 3. notifications (must NOT emit any reply)
+            input.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            input.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":99}}\n")
+            input.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/unknown\"}\n")
+            // 4. ping with string id
+            input.push_str("{\"jsonrpc\":\"2.0\",\"id\":\"p-1\",\"method\":\"ping\"}\n")
+            // 5. tools/list
+            input.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
+            // 6. tools/call targets (valid)
+            input.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"targets\"}}\n")
+            // 7. tools/call unknown tool -> MCP tool error (isError: true)
+            input.push_str("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"no_such_tool\",\"arguments\":{}}}\n")
+            // 8. unknown method -> -32601
+            input.push_str("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"bogus/method\"}\n")
+            // 9. malformed JSON -> -32700 (trailing unterminated line at EOF)
+            input.push_str("{broken json")
+
+            std.sys.Stdio.Capture.feed(input)
+
+            let rc = provide { std.Unsafe } {
+                provide { WinAll } {
+                    let e = Engine.new(.None)
+                    let code = main_run_mcp_stdio(mut e)
+                    e.close()
+                    code
+                }
+            }
+            assert rc == 0u8
+            let stderr_txt = std.sys.Stdio.Capture.stderr_text()?
+            assert stderr_txt.is_empty()
+
+            let stdout_txt = std.sys.Stdio.Capture.stdout_text()?
+            let lines = stdout_txt.lines()
+            // Expect exactly 7 responses (initialize, ping, tools/list, tools/call ok, tools/call err, unknown method, parse error)
+            assert lines.len() == 7
+
+            // 1. initialize
+            let c0 = std.json.Cursor.new(lines[0])
+            assert c0.field("id")?.as_u64()? == 0
+            let r0 = c0.field("result")?
+            assert r0.field("protocolVersion")?.as_str()? == "2025-11-25"
+            assert r0.field("serverInfo")?.field("name")?.as_str()? == "bettercomputeruse"
+
+            // 2. ping
+            let c1 = std.json.Cursor.new(lines[1])
+            assert c1.field("id")?.as_str()? == "p-1"
+            assert c1.field("result")?.kind()? is .Object
+
+            // 3. tools/list
+            let c2 = std.json.Cursor.new(lines[2])
+            assert c2.field("id")?.as_u64()? == 2
+            assert c2.field("result")?.field("tools")?.kind()? is .Array
+
+            // 4. tools/call targets
+            let c3 = std.json.Cursor.new(lines[3])
+            assert c3.field("id")?.as_u64()? == 3
+            assert c3.field("result")?.field("isError")?.as_bool()? == false
+
+            // 5. tools/call unknown tool -> isError: true
+            let c4 = std.json.Cursor.new(lines[4])
+            assert c4.field("id")?.as_u64()? == 4
+            assert c4.field("result")?.field("isError")?.as_bool()? == true
+
+            // 6. unknown method -> -32601
+            let c5 = std.json.Cursor.new(lines[5])
+            assert c5.field("id")?.as_u64()? == 5
+            assert c5.field("error")?.field("code")?.as_i64()? == -32601
+
+            // 7. parse error -> -32700
+            let c6 = std.json.Cursor.new(lines[6])
+            assert c6.field("id")?.kind()? is .Null
+            assert c6.field("error")?.field("code")?.as_i64()? == -32700
+        }
+    }
+}
+
+test "main --selftest and CLI argument validation" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.push_arg("--selftest")
+            let rc = main()
+            assert rc == 0u8
+            assert std.sys.Stdio.Capture.stdout_text()? == "OK targets\n"
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        }
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.push_arg("--bench-backend")
+            let rc = main()
+            assert rc == 2u8
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            assert !std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        }
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.push_arg("--bench-backend")
+            std.sys.Env.Test.push_arg("not-an-hwnd")
+            std.sys.Env.Test.push_arg("5")
+            std.sys.Env.Test.push_arg("run-1")
+            let rc = main()
+            assert rc == 2u8
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            assert !std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        }
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.push_arg("--bench-backend")
+            std.sys.Env.Test.push_arg("0x1234")
+            std.sys.Env.Test.push_arg("0")
+            std.sys.Env.Test.push_arg("run-1")
+            let rc = main()
+            assert rc == 2u8
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            assert !std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        }
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.push_arg("--bogus-flag")
+            let rc = main()
+            assert rc == 2u8
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            assert !std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        }
+    }
+}
+
+test "mcp jsonrpc edge cases: invalid request, null arguments, bad arguments, trailing garbage" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let input = std.bytes.Bytes.with_capacity(512)
+            // Non-object JSON -> -32600 Invalid Request
+            input.push_str("[1,2,3]\n")
+            // Missing method -> -32600 Invalid Request
+            input.push_str("{\"jsonrpc\":\"2.0\",\"id\":10}\n")
+            // Client JSON-RPC response (result, no method) -> ignored silently
+            input.push_str("{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{}}\n")
+            // tools/call with null arguments -> defaults to "{}" -> ok
+            input.push_str("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"targets\",\"arguments\":null}}\n")
+            // tools/call with non-object arguments -> -32602 Invalid params
+            input.push_str("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"targets\",\"arguments\":\"bad\"}}\n")
+            // Trailing garbage after valid JSON -> -32700 Parse error
+            input.push_str("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"ping\"} trailing\n")
+
+            std.sys.Stdio.Capture.feed(input)
+
+            let rc = provide { std.Unsafe } {
+                provide { WinAll } {
+                    let e = Engine.new(.Some(""))
+                    let code = main_run_mcp_stdio(mut e)
+                    e.close()
+                    code
+                }
+            }
+            assert rc == 0u8
+            let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+            assert lines.len() == 5
+
+            assert std.json.Cursor.new(lines[0]).field("error")?.field("code")?.as_i64()? == -32600
+            assert std.json.Cursor.new(lines[1]).field("id")?.as_u64()? == 10
+            assert std.json.Cursor.new(lines[1]).field("error")?.field("code")?.as_i64()? == -32600
+            assert std.json.Cursor.new(lines[2]).field("id")?.as_u64()? == 12
+            assert std.json.Cursor.new(lines[2]).field("result")?.field("isError")?.as_bool()? == false
+            assert std.json.Cursor.new(lines[3]).field("id")?.as_u64()? == 13
+            assert std.json.Cursor.new(lines[3]).field("error")?.field("code")?.as_i64()? == -32602
+            assert std.json.Cursor.new(lines[4]).field("error")?.field("code")?.as_i64()? == -32700
+        }
+    }
+}

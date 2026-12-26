@@ -1,0 +1,1210 @@
+/// Pure, deterministic claim normalization/evaluation, state hashing,
+/// node diffing, node filtering, and watchdog loop-policy helpers.
+namespace bcu
+
+priv const POLICY_TEXT_LIMIT: u64 = 512
+
+@derive(Eq, Show)
+pub enum ClaimKind {
+    Value { ref_id: str, equals: str }
+    Checked { ref_id: str, equals: bool }
+    Selected { ref_id: str, equals: bool }
+    Expanded { ref_id: str, equals: bool }
+    Focused { ref_id: str, equals: bool }
+    Enabled { ref_id: str, equals: bool }
+    Appears { role: Option<str>, name: str }
+    Gone { ref_id: str }
+    TitleContains { text: str }
+    TitleEquals { text: str }
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+pub enum TriBool {
+    True
+    False
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct NodeChange {
+    pub ref_id: str
+    pub fields: Vec<str>
+    pub value: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct NodeDelta {
+    pub added: Vec<Node>
+    pub removed: Vec<str>
+    pub changed: Vec<NodeChange>
+}
+
+@derive(Eq, Show)
+pub struct WatchView {
+    pub strikes: u64
+    pub blocked: bool
+    pub oscillating: bool
+    pub hint: Option<str>
+}
+
+priv struct StrikeEntry {
+    baseline: str
+    count: u64
+}
+
+pub struct Watchdog {
+    priv strike_limit: u64
+    priv history: u64
+    priv strikes: Map<str, StrikeEntry>
+    priv poisoned: Map<str, str>
+    priv after: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// JSON claim normalization & serialization
+
+priv fn is_property_claim_key(k: str) -> bool {
+    k == "value" || k == "checked" || k == "selected" || k == "expanded" || k == "focused" || k == "enabled"
+}
+
+priv fn is_canonical_claim_key(k: str) -> bool {
+    is_property_claim_key(k) || k == "appears" || k == "gone" || k == "title" || k == "closed"
+}
+
+priv fn is_shorthand_claim_key(k: str) -> bool {
+    is_property_claim_key(k) || k == "absent"
+}
+
+priv fn bad_expect(pos: u64, msg: str) -> HarnessError {
+    HarnessError.new("BAD_ARGS", "expect[$pos]: $msg")
+}
+
+priv fn require_str_val(c: std.json.Cursor, pos: u64, label: str, cleaned: bool) -> str fails { std.json.Bad, HarnessError } {
+    if !(c.kind()? is std.json.Kind.Str) {
+        fail bad_expect(pos, "$label must be a string")
+    }
+    let raw = c.as_str()?
+    let checked = if cleaned { clean_text(raw, POLICY_TEXT_LIMIT) } else { raw.trim() }
+    if checked.is_empty() {
+        fail bad_expect(pos, "$label must not be empty")
+    }
+    raw
+}
+
+priv fn require_ref_val(c: std.json.Cursor, pos: u64, label: str) -> str fails { std.json.Bad, HarnessError } {
+    if !(c.kind()? is std.json.Kind.Str) {
+        fail bad_expect(pos, "$label must be a non-empty element reference")
+    }
+    let raw = c.as_str()?
+    if raw.trim().is_empty() {
+        fail bad_expect(pos, "$label must be a non-empty element reference")
+    }
+    raw
+}
+
+priv fn require_bool_val(c: std.json.Cursor, pos: u64, label: str) -> bool fails { std.json.Bad, HarnessError } {
+    if !(c.kind()? is std.json.Kind.Bool) {
+        fail bad_expect(pos, "$label must be a boolean")
+    }
+    c.as_bool()?
+}
+
+priv fn make_bool_claim(variant: str, ref_id: str, equals: bool) -> ClaimKind {
+    if variant == "checked" {
+        return ClaimKind.Checked { ref_id: ref_id.clone(), equals }
+    }
+    if variant == "selected" {
+        return ClaimKind.Selected { ref_id: ref_id.clone(), equals }
+    }
+    if variant == "expanded" {
+        return ClaimKind.Expanded { ref_id: ref_id.clone(), equals }
+    }
+    if variant == "focused" {
+        return ClaimKind.Focused { ref_id: ref_id.clone(), equals }
+    }
+    ClaimKind.Enabled { ref_id: ref_id.clone(), equals }
+}
+
+priv fn parse_property_payload(variant: str, payload: std.json.Cursor, pos: u64) -> ClaimKind fails { std.json.Bad, HarnessError } {
+    if !(payload.kind()? is std.json.Kind.Object) {
+        fail bad_expect(pos, "$variant must be an object")
+    }
+    let cur = payload
+    let ref_val: Option<str> = .None
+    let eq_str: Option<str> = .None
+    let eq_bool: Option<bool> = .None
+    let unknown: Vec<str> = []
+    loop {
+        let .Some(f) = cur.next_field()? else { break }
+        let k = f.key_str()?
+        if k == "ref" {
+            if ref_val.is_some() {
+                fail bad_expect(pos, "$variant has duplicate key: ref")
+            }
+            ref_val = .Some(require_ref_val(f.value, pos, "$variant.ref")?)
+        } else if k == "equals" {
+            if eq_str.is_some() || eq_bool.is_some() {
+                fail bad_expect(pos, "$variant has duplicate key: equals")
+            }
+            if variant == "value" {
+                eq_str = .Some(require_str_val(f.value, pos, "value.equals", false)?)
+            } else {
+                eq_bool = .Some(require_bool_val(f.value, pos, "$variant.equals")?)
+            }
+        } else {
+            unknown.push(k)
+        }
+    }
+    if !unknown.is_empty() {
+        unknown.sort()
+        let joined = std.text.join(unknown, ", ")
+        fail bad_expect(pos, "$variant has unknown key(s): $joined")
+    }
+    let .Some(ref_id) = ref_val else {
+        fail bad_expect(pos, "$variant is missing key(s): ref")
+    }
+    if variant == "value" {
+        let .Some(equals) = eq_str else {
+            fail bad_expect(pos, "$variant is missing key(s): equals")
+        }
+        return ClaimKind.Value { ref_id, equals }
+    }
+    let .Some(equals) = eq_bool else {
+        fail bad_expect(pos, "$variant is missing key(s): equals")
+    }
+    make_bool_claim(variant, ref_id, equals)
+}
+
+priv fn parse_appears_payload(payload: std.json.Cursor, pos: u64) -> ClaimKind fails { std.json.Bad, HarnessError } {
+    if !(payload.kind()? is std.json.Kind.Object) {
+        fail bad_expect(pos, "appears must be an object")
+    }
+    let cur = payload
+    let name_val: Option<str> = .None
+    let role_val: Option<str> = .None
+    let unknown: Vec<str> = []
+    loop {
+        let .Some(f) = cur.next_field()? else { break }
+        let k = f.key_str()?
+        if k == "name" {
+            if name_val.is_some() {
+                fail bad_expect(pos, "appears has duplicate key: name")
+            }
+            name_val = .Some(require_str_val(f.value, pos, "appears.name", true)?)
+        } else if k == "role" {
+            if role_val.is_some() {
+                fail bad_expect(pos, "appears has duplicate key: role")
+            }
+            role_val = .Some(require_str_val(f.value, pos, "appears.role", false)?)
+        } else {
+            unknown.push(k)
+        }
+    }
+    if !unknown.is_empty() {
+        unknown.sort()
+        let joined = std.text.join(unknown, ", ")
+        fail bad_expect(pos, "appears has unknown key(s): $joined")
+    }
+    let .Some(name) = name_val else {
+        fail bad_expect(pos, "appears is missing key(s): name")
+    }
+    ClaimKind.Appears { role: role_val, name }
+}
+
+priv fn parse_gone_payload(payload: std.json.Cursor, pos: u64) -> ClaimKind fails { std.json.Bad, HarnessError } {
+    if !(payload.kind()? is std.json.Kind.Object) {
+        fail bad_expect(pos, "gone must be an object")
+    }
+    let cur = payload
+    let ref_val: Option<str> = .None
+    let unknown: Vec<str> = []
+    loop {
+        let .Some(f) = cur.next_field()? else { break }
+        let k = f.key_str()?
+        if k == "ref" {
+            if ref_val.is_some() {
+                fail bad_expect(pos, "gone has duplicate key: ref")
+            }
+            ref_val = .Some(require_ref_val(f.value, pos, "gone.ref")?)
+        } else {
+            unknown.push(k)
+        }
+    }
+    if !unknown.is_empty() {
+        unknown.sort()
+        let joined = std.text.join(unknown, ", ")
+        fail bad_expect(pos, "gone has unknown key(s): $joined")
+    }
+    let .Some(ref_id) = ref_val else {
+        fail bad_expect(pos, "gone is missing key(s): ref")
+    }
+    ClaimKind.Gone { ref_id }
+}
+
+priv fn parse_title_payload(payload: std.json.Cursor, pos: u64) -> ClaimKind fails { std.json.Bad, HarnessError } {
+    let k = payload.kind()?
+    if k is std.json.Kind.Str {
+        let text = require_str_val(payload, pos, "title", false)?
+        return ClaimKind.TitleContains { text }
+    }
+    if !(k is std.json.Kind.Object) {
+        fail bad_expect(pos, "title must be an object")
+    }
+    let cur = payload
+    let contains_val: Option<str> = .None
+    let equals_val: Option<str> = .None
+    let unknown: Vec<str> = []
+    loop {
+        let .Some(f) = cur.next_field()? else { break }
+        let fk = f.key_str()?
+        if fk == "contains" {
+            if contains_val.is_some() {
+                fail bad_expect(pos, "title has duplicate key: contains")
+            }
+            contains_val = .Some(require_str_val(f.value, pos, "title.contains", false)?)
+        } else if fk == "equals" {
+            if equals_val.is_some() {
+                fail bad_expect(pos, "title has duplicate key: equals")
+            }
+            equals_val = .Some(require_str_val(f.value, pos, "title.equals", false)?)
+        } else {
+            unknown.push(fk)
+        }
+    }
+    if !unknown.is_empty() {
+        unknown.sort()
+        let joined = std.text.join(unknown, ", ")
+        fail bad_expect(pos, "title has unknown key(s): $joined")
+    }
+    if contains_val.is_some() && equals_val.is_some() {
+        fail bad_expect(pos, "title needs exactly one of contains or equals")
+    }
+    if contains_val is .Some(text) {
+        return ClaimKind.TitleContains { text }
+    }
+    if equals_val is .Some(text) {
+        return ClaimKind.TitleEquals { text }
+    }
+    fail bad_expect(pos, "title needs exactly one of contains or equals")
+}
+
+priv fn parse_single_claim(claim_cur: std.json.Cursor, pos: u64) -> ClaimKind fails { std.json.Bad, HarnessError } {
+    if !(claim_cur.kind()? is std.json.Kind.Object) {
+        fail bad_expect(pos, "a claim must be an object")
+    }
+    // Pass 1: validate key set, duplicates, and single variant key.
+    let scan = claim_cur
+    let keys: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let has_of = false
+    loop {
+        let .Some(f) = scan.next_field()? else { break }
+        let k = f.key_str()?
+        if !seen.insert(k.clone()) {
+            fail bad_expect(pos, "claim has duplicate key: $k")
+        }
+        if k == "of" {
+            has_of = true
+        }
+        keys.push(k)
+    }
+    if keys.is_empty() {
+        fail bad_expect(pos, "a claim cannot be empty")
+    }
+
+    if has_of {
+        let unknown: Vec<str> = []
+        let variant_key = ""
+        let variant_count: u64 = 0
+        for k in keys {
+            if k == "of" { continue }
+            if !is_shorthand_claim_key(k) {
+                unknown.push(k.clone())
+            } else {
+                variant_key = k.clone()
+                variant_count += 1
+            }
+        }
+        if !unknown.is_empty() {
+            unknown.sort()
+            let joined = std.text.join(unknown, ", ")
+            fail bad_expect(pos, "claim has unknown key(s): $joined")
+        }
+        if variant_count != 1 {
+            fail bad_expect(pos, "a claim needs exactly one variant key")
+        }
+        // Pass 2: parse `of` and the single shorthand variant directly from field cursors.
+        let cur = claim_cur
+        let ref_val: Option<str> = .None
+        let val_str: Option<str> = .None
+        let val_bool: Option<bool> = .None
+        loop {
+            let .Some(f) = cur.next_field()? else { break }
+            let k = f.key_str()?
+            if k == "of" {
+                ref_val = .Some(require_ref_val(f.value, pos, "of")?)
+            } else if k == variant_key {
+                if variant_key == "absent" {
+                    if !(f.value.kind()? is std.json.Kind.Bool) {
+                        fail bad_expect(pos, "absent must be true")
+                    }
+                    if !f.value.as_bool()? {
+                        fail bad_expect(pos, "absent must be true")
+                    }
+                    val_bool = .Some(true)
+                } else if variant_key == "value" {
+                    val_str = .Some(require_str_val(f.value, pos, "value", false)?)
+                } else {
+                    val_bool = .Some(require_bool_val(f.value, pos, variant_key)?)
+                }
+            }
+        }
+        let .Some(ref_id) = ref_val else {
+            fail bad_expect(pos, "of must be a non-empty element reference")
+        }
+        if variant_key == "absent" {
+            return ClaimKind.Gone { ref_id }
+        }
+        if variant_key == "value" {
+            let .Some(eq_text) = val_str else {
+                fail bad_expect(pos, "value must be a string")
+            }
+            return ClaimKind.Value { ref_id, equals: eq_text }
+        }
+        let .Some(eq_bool) = val_bool else {
+            fail bad_expect(pos, "$variant_key must be a boolean")
+        }
+        return make_bool_claim(variant_key, ref_id, eq_bool)
+    }
+
+    let unknown: Vec<str> = []
+    let variant_key = ""
+    let variant_count: u64 = 0
+    for k in keys {
+        if !is_canonical_claim_key(k) {
+            unknown.push(k.clone())
+        } else {
+            variant_key = k.clone()
+            variant_count += 1
+        }
+    }
+    if !unknown.is_empty() {
+        unknown.sort()
+        let joined = std.text.join(unknown, ", ")
+        fail bad_expect(pos, "claim has unknown key(s): $joined")
+    }
+    if variant_count != 1 {
+        fail bad_expect(pos, "a claim needs exactly one variant key")
+    }
+
+    // Pass 2: parse the single canonical variant directly from its field cursor.
+    let cur = claim_cur
+    loop {
+        let .Some(f) = cur.next_field()? else { break }
+        let k = f.key_str()?
+        if k == variant_key {
+            if is_property_claim_key(variant_key) {
+                return parse_property_payload(variant_key, f.value, pos)?
+            }
+            if variant_key == "appears" {
+                return parse_appears_payload(f.value, pos)?
+            }
+            if variant_key == "gone" {
+                return parse_gone_payload(f.value, pos)?
+            }
+            if variant_key == "title" {
+                return parse_title_payload(f.value, pos)?
+            }
+            // variant_key == "closed"
+            if !(f.value.kind()? is std.json.Kind.Bool) {
+                fail bad_expect(pos, "closed must be true")
+            }
+            if !f.value.as_bool()? {
+                fail bad_expect(pos, "closed must be true")
+            }
+            return ClaimKind.Closed
+        }
+    }
+    fail bad_expect(pos, "a claim needs exactly one variant key")
+}
+
+priv fn parse_expect_root(raw_json: str) -> Vec<ClaimKind> fails { std.json.Bad, HarnessError } {
+    let check = std.json.Cursor.new(raw_json)
+    if check.at_end() {
+        fail HarnessError.new("BAD_ARGS", "expect must be a claim object or a list of claim objects")
+    }
+    check.skip_value()?
+    if !check.at_end() {
+        fail HarnessError.new("BAD_ARGS", "Invalid expect JSON: trailing tokens")
+    }
+
+    let cur = std.json.Cursor.new(raw_json)
+    let k = cur.kind()?
+    if k is std.json.Kind.Null {
+        return []
+    }
+    if k is std.json.Kind.Object {
+        let out: Vec<ClaimKind> = []
+        out.push(parse_single_claim(cur, 0)?)
+        return out
+    }
+    if k is std.json.Kind.Array {
+        let out: Vec<ClaimKind> = []
+        let pos: u64 = 0
+        loop {
+            let .Some(elem) = cur.next_elem()? else { break }
+            out.push(parse_single_claim(elem, pos)?)
+            pos += 1
+        }
+        return out
+    }
+    fail HarnessError.new("BAD_ARGS", "expect must be a claim object or a list of claim objects")
+}
+
+pub fn normalize_expect_json(raw_json: str) -> Vec<ClaimKind> fails { HarnessError } {
+    try {
+        parse_expect_root(raw_json)?
+    } catch {
+        std.json.Bad { .. } => fail HarnessError.new("BAD_ARGS", "Invalid expect JSON")
+        _ => ?
+    }
+}
+
+priv fn write_claim_obj(mut w: std.json.Writer, c: ClaimKind) {
+    w.begin_object()
+    match c {
+        .Value { ref_id, equals } => {
+            w.key("value")
+            w.begin_object()
+            w.field_str("ref", ref_id)
+            w.field_str("equals", equals)
+            w.end_object()
+        }
+        .Checked { ref_id, equals } => {
+            w.key("checked")
+            w.begin_object()
+            w.field_str("ref", ref_id)
+            w.field_bool("equals", equals)
+            w.end_object()
+        }
+        .Selected { ref_id, equals } => {
+            w.key("selected")
+            w.begin_object()
+            w.field_str("ref", ref_id)
+            w.field_bool("equals", equals)
+            w.end_object()
+        }
+        .Expanded { ref_id, equals } => {
+            w.key("expanded")
+            w.begin_object()
+            w.field_str("ref", ref_id)
+            w.field_bool("equals", equals)
+            w.end_object()
+        }
+        .Focused { ref_id, equals } => {
+            w.key("focused")
+            w.begin_object()
+            w.field_str("ref", ref_id)
+            w.field_bool("equals", equals)
+            w.end_object()
+        }
+        .Enabled { ref_id, equals } => {
+            w.key("enabled")
+            w.begin_object()
+            w.field_str("ref", ref_id)
+            w.field_bool("equals", equals)
+            w.end_object()
+        }
+        .Appears { role, name } => {
+            w.key("appears")
+            w.begin_object()
+            if role is .Some(r) {
+                w.field_str("role", r)
+            }
+            w.field_str("name", name)
+            w.end_object()
+        }
+        .Gone { ref_id } => {
+            w.key("gone")
+            w.begin_object()
+            w.field_str("ref", ref_id)
+            w.end_object()
+        }
+        .TitleContains { text } => {
+            w.key("title")
+            w.begin_object()
+            w.field_str("contains", text)
+            w.end_object()
+        }
+        .TitleEquals { text } => {
+            w.key("title")
+            w.begin_object()
+            w.field_str("equals", text)
+            w.end_object()
+        }
+        .Closed => {
+            w.field_bool("closed", true)
+        }
+    }
+    w.end_object()
+}
+
+pub fn claims_to_json(claims: Vec<ClaimKind>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for c in claims {
+        write_claim_obj(mut w, c)
+    }
+    w.end_array()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Claim inspection & tri-valued evaluation
+
+pub fn claim_is_state_on_ref(c: ClaimKind, target_ref: str) -> bool {
+    match c {
+        .Value { ref_id, .. } => ref_id == target_ref
+        .Checked { ref_id, .. } => ref_id == target_ref
+        .Selected { ref_id, .. } => ref_id == target_ref
+        .Expanded { ref_id, .. } => ref_id == target_ref
+        .Focused { ref_id, .. } => ref_id == target_ref
+        .Enabled { ref_id, .. } => ref_id == target_ref
+        .Appears { .. } => false
+        .Gone { .. } => false
+        .TitleContains { .. } => false
+        .TitleEquals { .. } => false
+        .Closed => false
+    }
+}
+
+pub fn claim_referenced_refs(claims: Vec<ClaimKind>) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for c in claims {
+        let maybe_ref: Option<str> = match c {
+            .Value { ref_id, .. } => .Some(ref_id.clone())
+            .Checked { ref_id, .. } => .Some(ref_id.clone())
+            .Selected { ref_id, .. } => .Some(ref_id.clone())
+            .Expanded { ref_id, .. } => .Some(ref_id.clone())
+            .Focused { ref_id, .. } => .Some(ref_id.clone())
+            .Enabled { ref_id, .. } => .Some(ref_id.clone())
+            .Gone { ref_id } => .Some(ref_id.clone())
+            .Appears { .. } => .None
+            .TitleContains { .. } => .None
+            .TitleEquals { .. } => .None
+            .Closed => .None
+        }
+        if maybe_ref is .Some(r) {
+            if seen.insert(r.clone()) {
+                out.push(r)
+            }
+        }
+    }
+    out
+}
+
+priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn state_bool(states: Vec<str>, true_token: str, false_token: str, has_unknown: bool, unknown_token: str) -> Option<bool> {
+    if has_unknown && vec_contains_str(states, unknown_token) {
+        return .None
+    }
+    let has_t = vec_contains_str(states, true_token)
+    let has_f = vec_contains_str(states, false_token)
+    if has_t && has_f { return .None }
+    if has_t { return .Some(true) }
+    if has_f { return .Some(false) }
+    .None
+}
+
+priv fn expanded_state(states: Vec<str>) -> Option<bool> {
+    if vec_contains_str(states, "partially-expanded") {
+        return .None
+    }
+    let has_t = vec_contains_str(states, "expanded")
+    let has_f = vec_contains_str(states, "collapsed") || vec_contains_str(states, "leaf")
+    if has_t && has_f { return .None }
+    if has_t { return .Some(true) }
+    if has_f { return .Some(false) }
+    .None
+}
+
+priv fn node_eval_value(node: Node) -> Option<str> {
+    if node.password {
+        return .None
+    }
+    if node.raw_value is .Some(rv) {
+        return .Some(rv.clone())
+    }
+    if node.value is .Some(v) {
+        return .Some(v.clone())
+    }
+    .None
+}
+
+priv fn tri_from_bool(b: bool) -> TriBool {
+    if b { TriBool.True } else { TriBool.False }
+}
+
+priv fn evaluate_single_claim(
+    claim: ClaimKind,
+    nodes: Vec<Node>,
+    index: Map<str, u64>,
+    title: str,
+    exists: bool,
+    complete: bool,
+) -> TriBool {
+    match claim {
+        .Closed => tri_from_bool(!exists)
+        .TitleContains { text } => tri_from_bool(title.contains(text))
+        .TitleEquals { text } => tri_from_bool(title == text)
+        .Appears { role, name } => {
+            let wanted_name = clean_text(name, POLICY_TEXT_LIMIT)
+            let wanted_role: Option<str> = match role {
+                .Some(r) => .Some(ascii_lower(r))
+                .None => .None
+            }
+            let found = for node in nodes {
+                let role_ok = match wanted_role {
+                    .None => true
+                    .Some(wr) => ascii_lower(node.role) == wr
+                }
+                if role_ok && clean_text(node.name, POLICY_TEXT_LIMIT) == wanted_name {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found && !complete && exists {
+                TriBool.Unknown
+            } else {
+                tri_from_bool(found)
+            }
+        }
+        .Gone { ref_id } => {
+            if index.contains(ref_id) {
+                TriBool.False
+            } else if !complete {
+                TriBool.Unknown
+            } else {
+                TriBool.True
+            }
+        }
+        .Value { ref_id, equals } => {
+            let .Some(idx) = index.lookup(ref_id) else { return TriBool.Unknown }
+            let .Some(actual) = node_eval_value(nodes[idx]) else { return TriBool.Unknown }
+            tri_from_bool(actual == equals)
+        }
+        .Checked { ref_id, equals } => {
+            let .Some(idx) = index.lookup(ref_id) else { return TriBool.Unknown }
+            let .Some(actual) = state_bool(nodes[idx].states, "checked", "unchecked", true, "indeterminate") else { return TriBool.Unknown }
+            tri_from_bool(actual == equals)
+        }
+        .Selected { ref_id, equals } => {
+            let .Some(idx) = index.lookup(ref_id) else { return TriBool.Unknown }
+            let .Some(actual) = state_bool(nodes[idx].states, "selected", "not-selected", false, "") else { return TriBool.Unknown }
+            tri_from_bool(actual == equals)
+        }
+        .Expanded { ref_id, equals } => {
+            let .Some(idx) = index.lookup(ref_id) else { return TriBool.Unknown }
+            let .Some(actual) = expanded_state(nodes[idx].states) else { return TriBool.Unknown }
+            tri_from_bool(actual == equals)
+        }
+        .Focused { ref_id, equals } => {
+            let .Some(idx) = index.lookup(ref_id) else { return TriBool.Unknown }
+            tri_from_bool(nodes[idx].focused == equals)
+        }
+        .Enabled { ref_id, equals } => {
+            let .Some(idx) = index.lookup(ref_id) else { return TriBool.Unknown }
+            tri_from_bool(nodes[idx].enabled == equals)
+        }
+    }
+}
+
+pub fn evaluate_claims(claims: Vec<ClaimKind>, nodes: Vec<Node>, title: str, exists: bool, complete: bool) -> TriBool {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..nodes.len() {
+        index.insert(nodes[i].ref_id.clone(), i)
+    }
+    let unknown = false
+    for claim in claims {
+        let res = evaluate_single_claim(claim, nodes, index, title, exists, complete)
+        match res {
+            .False => return TriBool.False
+            .Unknown => { unknown = true }
+            .True => {}
+        }
+    }
+    if unknown { TriBool.Unknown } else { TriBool.True }
+}
+
+// ---------------------------------------------------------------------------
+// Press pattern selection & default claim derivation
+
+priv fn is_select_role(role: str) -> bool {
+    role == "RadioButton"
+        || role == "TabItem"
+        || role == "ListItem"
+        || role == "TreeItem"
+        || role == "MenuItem"
+        || role == "DataItem"
+}
+
+pub fn choose_press_pattern(node: UiaNode) -> Option<str> {
+    if vec_contains_str(node.patterns, "toggle") && node.role == "CheckBox" {
+        return .Some("toggle")
+    }
+    if vec_contains_str(node.patterns, "select") && is_select_role(node.role) {
+        return .Some("select")
+    }
+    if vec_contains_str(node.patterns, "expand") {
+        if node.expand_state is .Some(es) {
+            if es == 0 || es == 2 {
+                return .Some("expand")
+            }
+            if es == 1 {
+                return .Some("collapse")
+            }
+        }
+    }
+    if vec_contains_str(node.patterns, "invoke") {
+        return .Some("invoke")
+    }
+    if vec_contains_str(node.patterns, "toggle") {
+        return .Some("toggle")
+    }
+    if vec_contains_str(node.patterns, "select") {
+        return .Some("select")
+    }
+    if vec_contains_str(node.patterns, "expand") {
+        return .Some("expand")
+    }
+    .None
+}
+
+priv fn expand_from_states(states: Vec<str>) -> Option<str> {
+    if vec_contains_str(states, "partially-expanded") {
+        return .None
+    }
+    let expanded = vec_contains_str(states, "expanded")
+    let collapsed = vec_contains_str(states, "collapsed")
+    let leaf = vec_contains_str(states, "leaf")
+    if expanded && (collapsed || leaf) {
+        return .None
+    }
+    if expanded {
+        return .Some("expanded")
+    }
+    if collapsed {
+        return .Some("collapsed")
+    }
+    if leaf {
+        return .Some("leaf")
+    }
+    .None
+}
+
+pub fn derive_default_claims(action: str, node: Option<Node>, pattern: Option<str>, text: Option<str>) -> Option<Vec<ClaimKind>> {
+    if action == "set" {
+        let .Some(n) = node else { return .None }
+        if n.password { return .None }
+        let .Some(t) = text else { return .None }
+        let out: Vec<ClaimKind> = []
+        out.push(ClaimKind.Value { ref_id: n.ref_id.clone(), equals: t.clone() })
+        return .Some(out)
+    }
+    if action != "press" {
+        return .None
+    }
+    let .Some(n) = node else { return .None }
+    let .Some(pat) = pattern else { return .None }
+    if pat == "toggle" {
+        let .Some(baseline) = state_bool(n.states, "checked", "unchecked", true, "indeterminate") else { return .None }
+        let out: Vec<ClaimKind> = []
+        out.push(ClaimKind.Checked { ref_id: n.ref_id.clone(), equals: !baseline })
+        return .Some(out)
+    }
+    if pat == "select" {
+        let .Some(_) = state_bool(n.states, "selected", "not-selected", false, "") else { return .None }
+        let out: Vec<ClaimKind> = []
+        out.push(ClaimKind.Selected { ref_id: n.ref_id.clone(), equals: true })
+        return .Some(out)
+    }
+    if pat == "expand" {
+        let .Some(st) = expand_from_states(n.states) else { return .None }
+        if st != "expanded" && st != "collapsed" {
+            return .None
+        }
+        let out: Vec<ClaimKind> = []
+        out.push(ClaimKind.Expanded { ref_id: n.ref_id.clone(), equals: true })
+        return .Some(out)
+    }
+    if pat == "collapse" {
+        let .Some(st) = expand_from_states(n.states) else { return .None }
+        if st != "expanded" && st != "collapsed" && st != "leaf" {
+            return .None
+        }
+        let out: Vec<ClaimKind> = []
+        out.push(ClaimKind.Expanded { ref_id: n.ref_id.clone(), equals: false })
+        return .Some(out)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic semantic state signature
+
+pub fn state_signature(nodes: Vec<Node>, title: str, exists: bool, peer_fingerprint: str) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    // Keys emitted in exact sorted order matching Python json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=False).
+    w.begin_object()
+    w.field_bool("exists", exists)
+    w.key("nodes")
+    w.begin_array()
+    for node in nodes {
+        w.begin_object()
+        w.field_bool("enabled", node.enabled)
+        w.field_str("name", clean_text(node.name, POLICY_TEXT_LIMIT))
+        w.field_bool("password", node.password)
+        w.key("rect")
+        w.begin_array()
+        w.i64(node.rect.x.to_i64())
+        w.i64(node.rect.y.to_i64())
+        w.i64(node.rect.w.to_i64())
+        w.i64(node.rect.h.to_i64())
+        w.end_array()
+        w.field_str("role", node.role)
+        w.key("runtime_id")
+        w.begin_array()
+        for rid in node.runtime_id {
+            w.i64(rid.to_i64())
+        }
+        w.end_array()
+        let sorted_states = node.states.clone()
+        sorted_states.sort()
+        w.key("states")
+        w.begin_array()
+        for st in sorted_states {
+            w.str(st)
+        }
+        w.end_array()
+        match node_eval_value(node) {
+            .Some(v) => w.field_str("value", v)
+            .None => w.field_null("value")
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.field_str("peer_fingerprint", peer_fingerprint)
+    w.field_str("title", title)
+    w.end_object()
+    let bytes = w.finish_bytes()
+    sha256_hex(bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Node diffing (wire-order fields, stable identity, password-safe)
+
+priv fn safe_wire_value(node: Node) -> Option<str> {
+    if node.password {
+        return .None
+    }
+    let .Some(v) = node.value else { return .None }
+    let cleaned = clean_text(v, POLICY_TEXT_LIMIT)
+    if cleaned.is_empty() {
+        return .None
+    }
+    .Some(cleaned)
+}
+
+priv fn sanitize_added_node(node: Node) -> Node {
+    if !node.password {
+        return node.clone()
+    }
+    Node {
+        ref_id: node.ref_id.clone(),
+        local_id: node.local_id,
+        runtime_id: node.runtime_id.clone(),
+        role: node.role.clone(),
+        name: node.name.clone(),
+        value: .None,
+        rect: node.rect,
+        enabled: node.enabled,
+        focused: node.focused,
+        password: true,
+        actions: node.actions.clone(),
+        states: node.states.clone(),
+        depth: node.depth,
+        raw_value: .None,
+    }
+}
+
+priv fn node_identity_key(node: Node) -> str {
+    if !node.runtime_id.is_empty() {
+        let b = std.bytes.Bytes.with_capacity(32)
+        b.push_str("rid:")
+        for i in 0..node.runtime_id.len() {
+            if i > 0 { b.push_byte(',') }
+            b.push_i64(node.runtime_id[i].to_i64())
+        }
+        b.push_byte('|')
+        b.push_str(node.role)
+        return b.to_str() ?? ""
+    }
+    "ref:${node.ref_id}"
+}
+
+pub fn diff_nodes(before: Option<Vec<Node>>, after: Vec<Node>) -> NodeDelta {
+    let old_nodes: Vec<Node> = match before {
+        .Some(v) => v.clone()
+        .None => []
+    }
+    let buckets: Map<str, Vec<u64>> = Map.new()
+    for pos in 0..old_nodes.len() {
+        let key = node_identity_key(old_nodes[pos])
+        let bucket: Vec<u64> = match buckets.remove(key) {
+            .Some(b) => b
+            .None => []
+        }
+        bucket.push(pos)
+        buckets.insert(move key, move bucket)
+    }
+
+    let cursors: Map<str, u64> = Map.new()
+    let matched: Vec<bool> = Vec.filled(old_nodes.len(), false)
+    let added: Vec<Node> = []
+    let changed: Vec<NodeChange> = []
+
+    for new_node in after {
+        let key = node_identity_key(new_node)
+        let matched_pos: Option<u64> = match buckets.get_view(key) {
+            .None => .None
+            .Some(positions) => {
+                let cur = cursors.lookup(key) ?? 0
+                if cur < positions.len() {
+                    let p = positions[cur]
+                    cursors.insert(key.clone(), cur + 1)
+                    .Some(p)
+                } else {
+                    .None
+                }
+            }
+        }
+        let .Some(old_pos) = matched_pos else {
+            added.push(sanitize_added_node(new_node))
+            continue
+        }
+        matched[old_pos] = true
+        let old_node = old_nodes[old_pos]
+
+        // Compare in exact WIRE_FIELDS order: role, name, value, enabled, focused, password, states, actions.
+        let fields: Vec<str> = []
+        if old_node.role != new_node.role {
+            fields.push("role")
+        }
+        if clean_text(old_node.name, POLICY_TEXT_LIMIT) != clean_text(new_node.name, POLICY_TEXT_LIMIT) {
+            fields.push("name")
+        }
+        let old_val = safe_wire_value(old_node)
+        let new_val = safe_wire_value(new_node)
+        let value_changed = old_val != new_val
+        if value_changed {
+            fields.push("value")
+        }
+        if old_node.enabled != new_node.enabled {
+            fields.push("enabled")
+        }
+        if old_node.focused != new_node.focused {
+            fields.push("focused")
+        }
+        if old_node.password != new_node.password {
+            fields.push("password")
+        }
+        if old_node.states != new_node.states {
+            fields.push("states")
+        }
+        if old_node.actions != new_node.actions {
+            fields.push("actions")
+        }
+        if !fields.is_empty() {
+            let val_out: Option<str> = if value_changed { new_val } else { .None }
+            changed.push(NodeChange {
+                ref_id: new_node.ref_id.clone(),
+                fields,
+                value: val_out,
+            })
+        }
+    }
+
+    let removed: Vec<str> = []
+    for pos in 0..old_nodes.len() {
+        if !matched[pos] {
+            removed.push(old_nodes[pos].ref_id.clone())
+        }
+    }
+    NodeDelta { added, removed, changed }
+}
+
+// ---------------------------------------------------------------------------
+// Smart `look` node filtering
+
+pub fn filter_nodes(nodes: Vec<Node>, filter: LookFilter) -> Vec<Node> {
+    let want_role: Option<str> = match filter.role {
+        .Some(r) => {
+            let trimmed = r.trim()
+            if trimmed.is_empty() { .None } else { .Some(ascii_lower(trimmed)) }
+        }
+        .None => .None
+    }
+    let out: Vec<Node> = []
+    for node in nodes {
+        if filter.max_nodes is .Some(limit) {
+            if out.len() >= limit {
+                break
+            }
+        }
+        if filter.actionable_only && node.actions.is_empty() {
+            continue
+        }
+        if want_role is .Some(wr) {
+            if ascii_lower(node.role) != wr {
+                continue
+            }
+        }
+        if filter.name_contains is .Some(needle) {
+            if !needle.is_empty() && !contains_ci(node.name, needle) {
+                continue
+            }
+        }
+        if filter.value_contains is .Some(needle) {
+            if !needle.is_empty() {
+                if node.password {
+                    continue
+                }
+                let .Some(v) = node_eval_value(node) else { continue }
+                if !contains_ci(v, needle) {
+                    continue
+                }
+            }
+        }
+        out.push(node.clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Watchdog loop protection
+
+pub fn Watchdog.new(strike_limit: u64, history: u64) -> Watchdog {
+    let limit = if strike_limit == 0 { 2 } else { strike_limit }
+    Watchdog {
+        strike_limit: limit,
+        history,
+        strikes: Map.new(),
+        poisoned: Map.new(),
+        after: [],
+    }
+}
+
+priv fn watchdog_oscillating(w: Watchdog) -> bool {
+    let n = w.after.len()
+    n >= 4
+        && w.after[n - 4] == w.after[n - 2]
+        && w.after[n - 3] == w.after[n - 1]
+        && w.after[n - 4] != w.after[n - 3]
+}
+
+priv fn watchdog_view(w: Watchdog, key: str) -> WatchView {
+    let count: u64 = match w.strikes.get_view(key) {
+        .Some(entry) => entry.count
+        .None => 0
+    }
+    let blocked = count >= w.strike_limit
+    let oscillating = watchdog_oscillating(w)
+    let hint: Option<str> = if blocked && oscillating {
+        .Some("The same action produced only unchanged results from this state. Try a different action, target, or route. State is oscillating: the last four stable states alternate A-B-A-B. Stop and re-plan instead of repeating this cycle.")
+    } else if blocked {
+        .Some("The same action produced only unchanged results from this state. Try a different action, target, or route.")
+    } else if oscillating {
+        .Some("State is oscillating: the last four stable states alternate A-B-A-B. Stop and re-plan instead of repeating this cycle.")
+    } else {
+        .None
+    }
+    WatchView { strikes: count, blocked, oscillating, hint }
+}
+
+priv fn watchdog_push_after(mut w: Watchdog, sig: str) {
+    if w.history == 0 {
+        return
+    }
+    if w.after.len() >= w.history {
+        let keep = w.history - 1
+        let start = w.after.len() - keep
+        let next: Vec<str> = Vec.with_capacity(w.history)
+        for i in start..w.after.len() {
+            next.push(w.after[i].clone())
+        }
+        next.push(sig.clone())
+        w.after = next
+    } else {
+        w.after.push(sig.clone())
+    }
+}
+
+pub fn Watchdog.check(w: Watchdog, key: str, baseline_sig: str) fails { HarnessError } {
+    if w.poisoned.get_view(key) is .Some(poisoned_sig) {
+        if poisoned_sig == baseline_sig {
+            fail HarnessError.with_hint(
+                "LOOP_BLOCKED",
+                "The previous attempt of this action was ambiguous (it may have been delivered).",
+                "Re-observe and change state, target, or route before trying again. The identical retry from this state is blocked.",
+            )
+        }
+    }
+    if w.strikes.get_view(key) is .Some(entry) {
+        if entry.baseline == baseline_sig && entry.count >= w.strike_limit {
+            fail HarnessError.with_hint(
+                "LOOP_BLOCKED",
+                "Action '$key' has produced ${entry.count} consecutive unchanged results from the same baseline state.",
+                "Re-observe and choose a different action, target, or route. Repeating this action from this state is blocked.",
+            )
+        }
+    }
+}
+
+pub fn Watchdog.record(mut w: Watchdog, key: str, baseline_sig: str, after_sig: str, verdict: str) -> WatchView {
+    if verdict == "unchanged" {
+        let next_count: u64 = match w.strikes.get_view(key) {
+            .Some(entry) if entry.baseline == baseline_sig => entry.count + 1
+            _ => 1
+        }
+        w.strikes.insert(key.clone(), StrikeEntry { baseline: baseline_sig.clone(), count: next_count })
+        let _ = w.poisoned.remove(key)
+        watchdog_push_after(mut w, after_sig)
+    } else if verdict == "confirmed" || verdict == "changed" {
+        let _ = w.strikes.remove(key)
+        let _ = w.poisoned.remove(key)
+        watchdog_push_after(mut w, after_sig)
+    } else if verdict == "ambiguous" {
+        // A lost/ambiguous dispatch may have reached the app. Block only
+        // the identical action from the same baseline until state changes.
+        w.poisoned.insert(key.clone(), baseline_sig.clone())
+    } else if verdict == "already" || verdict == "closed" {
+        // No input was sent (already) or window closed: never clear strikes,
+        // never clear poison, and never append to stable state history.
+    }
+    watchdog_view(w, key)
+}
+
+pub fn Watchdog.reset(mut w: Watchdog) {
+    w.strikes = Map.new()
+    w.poisoned = Map.new()
+    w.after.clear()
+}

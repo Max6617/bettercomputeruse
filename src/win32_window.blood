@@ -1,0 +1,673 @@
+/// Pure Blood Win32 window enumeration, DPI awareness, integrity checks,
+/// foreground activation, secure desktop detection, and window management.
+namespace bcu
+
+priv const WIN_DPI_PER_MONITOR_V2: i64 = -4
+priv const WIN_ERROR_ACCESS_DENIED: u32 = 5
+priv const WIN_ERROR_INSUFFICIENT_BUFFER: u32 = 122
+priv const WIN_GW_HWNDNEXT: u32 = 2
+priv const WIN_GA_ROOT: u32 = 2
+priv const WIN_DWMWA_CLOAKED: u32 = 14
+priv const WIN_PROCESS_QUERY_LIMITED_INFO: u32 = 0x1000
+priv const WIN_TOKEN_QUERY: u32 = 0x0008
+priv const WIN_TOKEN_INTEGRITY_LEVEL: i32 = 25
+priv const WIN_SW_MAXIMIZE: i32 = 3
+priv const WIN_SW_MINIMIZE: i32 = 6
+priv const WIN_SW_RESTORE: i32 = 9
+priv const WIN_SWP_NOSIZE: u32 = 0x0001
+priv const WIN_SWP_NOMOVE: u32 = 0x0002
+priv const WIN_SWP_NOZORDER: u32 = 0x0004
+priv const WIN_WM_CLOSE: u32 = 0x0010
+priv const WIN_DESKTOP_READOBJECTS: u32 = 0x0001
+priv const WIN_UOI_NAME: i32 = 2
+priv const WIN_MAX_WINDOW_WALK: u64 = 4096
+
+priv struct WinProcNames {
+    pub process: str
+    pub path: str
+}
+
+/// Keeps an owned byte buffer alive until after raw pointers into it are read.
+priv fn win_keep_bytes(_buf: Vec<u8>) {}
+
+/// Make this process per-monitor-v2 DPI aware. Returns `true` when active.
+pub fn enable_dpi_awareness() -> bool needs { WinUser, WinKernel } {
+    let cur = WinUser.get_thread_dpi_awareness_context()
+    if cur != 0 && WinUser.are_dpi_awareness_contexts_equal(cur, WIN_DPI_PER_MONITOR_V2) != 0 {
+        return true
+    }
+    WinKernel.set_last_error(0u32)
+    if WinUser.set_process_dpi_awareness_context(WIN_DPI_PER_MONITOR_V2) != 0 {
+        return true
+    }
+    let err = WinKernel.get_last_error()
+    if err == WIN_ERROR_ACCESS_DENIED {
+        let cur2 = WinUser.get_thread_dpi_awareness_context()
+        if cur2 != 0 && WinUser.are_dpi_awareness_contexts_equal(cur2, WIN_DPI_PER_MONITOR_V2) != 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `hwnd` is a non-null, currently valid Win32 window handle.
+pub fn is_window(hwnd: u64) -> bool needs { WinUser } {
+    hwnd != 0 && WinUser.is_window(hwnd) != 0
+}
+
+/// Current foreground window handle, or 0 if none.
+pub fn get_foreground_hwnd() -> u64 needs { WinUser } {
+    WinUser.get_foreground_window()
+}
+
+/// True when `hwnd` is non-null and currently the foreground window.
+pub fn is_foreground(hwnd: u64) -> bool needs { WinUser } {
+    hwnd != 0 && hwnd == WinUser.get_foreground_window()
+}
+
+/// Bounding rectangle in physical screen pixels, or `.None` if unavailable or non-positive.
+pub fn get_window_rect_opt(hwnd: u64) -> Option<Rect> needs { WinUser } {
+    if hwnd == 0 { return .None }
+    let rc = WinRect { left: 0, top: 0, right: 0, bottom: 0 }
+    if WinUser.get_window_rect(hwnd, mut rc) == 0 {
+        return .None
+    }
+    let w64 = rc.right.to_i64() - rc.left.to_i64()
+    let h64 = rc.bottom.to_i64() - rc.top.to_i64()
+    if w64 <= 0 || h64 <= 0 || w64 > 2_147_483_647 || h64 > 2_147_483_647 {
+        return .None
+    }
+    .Some(Rect { x: rc.left, y: rc.top, w: w64.to_i32(), h: h64.to_i32() })
+}
+
+/// Process creation FILETIME as a 64-bit integer, or 0 on failure.
+pub fn process_start_time(pid: u32) -> u64 needs { WinKernel } {
+    if pid == 0 { return 0 }
+    let handle = WinKernel.open_process(WIN_PROCESS_QUERY_LIMITED_INFO, 0, pid)
+    if handle == 0 { return 0 }
+    let creation = WinFileTime { lo: 0, hi: 0 }
+    let exit_t = WinFileTime { lo: 0, hi: 0 }
+    let kernel_t = WinFileTime { lo: 0, hi: 0 }
+    let user_t = WinFileTime { lo: 0, hi: 0 }
+    let ok = WinKernel.get_process_times(handle, mut creation, mut exit_t, mut kernel_t, mut user_t)
+    let _ = WinKernel.close_handle(handle)
+    if ok == 0 { return 0 }
+    (creation.hi.to_u64() << 32u64) | creation.lo.to_u64()
+}
+
+priv fn win_window_title(hwnd: u64) -> str needs { WinUser } {
+    let length = WinUser.get_window_text_length_w(hwnd)
+    if length <= 0 { return "" }
+    let cap: u64 = if length > 65_535 { 65_536 } else { length.to_u64() + 1 }
+    let buf: Vec<u16> = Vec.filled(cap, 0u16)
+    let copied = WinUser.get_window_text_w(hwnd, mut buf.slice_mut(0, cap), cap.to_i32())
+    if copied <= 0 { return "" }
+    let n = copied.to_u64()
+    let end = if n < cap { n } else { cap }
+    utf16_to_utf8(buf.view_of()[0..end])
+}
+
+priv fn win_is_cloaked(hwnd: u64) -> bool needs { WinDwm } {
+    let cloaked: u32 = 0
+    let hr = WinDwm.dwm_get_window_attribute(hwnd, WIN_DWMWA_CLOAKED, mut cloaked, 4u32)
+    hr == 0 && cloaked != 0
+}
+
+priv fn win_pid_for_hwnd(hwnd: u64) -> u32 needs { WinUser } {
+    let pid: u32 = 0
+    if WinUser.get_window_thread_process_id(hwnd, mut pid) == 0 {
+        return 0
+    }
+    pid
+}
+
+priv fn win_path_basename(path: str) -> str {
+    let n = path.len()
+    if n == 0 { return "" }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == '\\' || b == '/' {
+            let tail: view str = path[(i + 1)..n]
+            return tail.to_owned()
+        }
+    }
+    path.clone()
+}
+
+priv fn win_query_image_path_with_cap(handle: u64, cap: u64) -> Option<str> needs { WinKernel } {
+    let buf: Vec<u16> = Vec.filled(cap, 0u16)
+    let size: u32 = cap.to_u32()
+    WinKernel.set_last_error(0u32)
+    if WinKernel.query_full_process_image_name_w(handle, 0u32, mut buf.slice_mut(0, cap), mut size) == 0 {
+        return .None
+    }
+    let n = size.to_u64()
+    let end = if n < cap { n } else { cap }
+    .Some(utf16_to_utf8(buf.view_of()[0..end]))
+}
+
+priv fn win_process_names_for_pid(pid: u32) -> WinProcNames needs { WinKernel } {
+    if pid == 0 {
+        return WinProcNames { process: "", path: "" }
+    }
+    let handle = WinKernel.open_process(WIN_PROCESS_QUERY_LIMITED_INFO, 0, pid)
+    if handle == 0 {
+        return WinProcNames { process: "", path: "" }
+    }
+    let full_opt = win_query_image_path_with_cap(handle, 1024)
+    let full = if full_opt is .Some(p) {
+        p
+    } else if WinKernel.get_last_error() == WIN_ERROR_INSUFFICIENT_BUFFER {
+        win_query_image_path_with_cap(handle, 32_768) ?? ""
+    } else {
+        ""
+    }
+    let _ = WinKernel.close_handle(handle)
+    let base = win_path_basename(full)
+    WinProcNames { process: base, path: full }
+}
+
+priv fn win_read_u64_le(buf: [u8]) -> u64 {
+    buf[0].to_u64()
+        | (buf[1].to_u64() << 8u64)
+        | (buf[2].to_u64() << 16u64)
+        | (buf[3].to_u64() << 24u64)
+        | (buf[4].to_u64() << 32u64)
+        | (buf[5].to_u64() << 40u64)
+        | (buf[6].to_u64() << 48u64)
+        | (buf[7].to_u64() << 56u64)
+}
+
+priv fn win_token_integrity_rid(proc_handle: u64) -> Option<u32> needs { std.Unsafe, WinKernel, WinAdvapi } {
+    if proc_handle == 0 { return .None }
+    let token: u64 = 0
+    if WinAdvapi.open_process_token(proc_handle, WIN_TOKEN_QUERY, mut token) == 0 || token == 0 {
+        return .None
+    }
+    let needed: u32 = 0
+    let none_buf: Option<[u8]> = .None
+    let _ = WinAdvapi.get_token_information(token, WIN_TOKEN_INTEGRITY_LEVEL, mut none_buf, 0u32, mut needed)
+    if needed < 8u32 || needed > 65_536u32 {
+        let _ = WinKernel.close_handle(token)
+        return .None
+    }
+    let len = needed.to_u64()
+    let buf: Vec<u8> = Vec.filled(len, 0u8)
+    let out_opt: Option<[u8]> = .Some(buf.slice_mut(0, len))
+    let ok = WinAdvapi.get_token_information(token, WIN_TOKEN_INTEGRITY_LEVEL, mut out_opt, needed, mut needed)
+    let _ = WinKernel.close_handle(token)
+    if ok == 0 {
+        return .None
+    }
+    // `TOKEN_MANDATORY_LABEL.Label.Sid` is at offset 0 and points inside `buf`.
+    let sid = win_read_u64_le(buf.view_of())
+    if sid == 0 {
+        win_keep_bytes(buf)
+        return .None
+    }
+    let count_ptr = WinAdvapi.get_sid_sub_authority_count(sid)
+    if count_ptr == 0 {
+        win_keep_bytes(buf)
+        return .None
+    }
+    let count = std.ffi.Ptr.from_raw<u8>(count_ptr).read()
+    if count == 0u8 {
+        win_keep_bytes(buf)
+        return .None
+    }
+    let rid_ptr = WinAdvapi.get_sid_sub_authority(sid, count.to_u32() - 1u32)
+    if rid_ptr == 0 {
+        win_keep_bytes(buf)
+        return .None
+    }
+    let rid = std.ffi.Ptr.from_raw<u32>(rid_ptr).read()
+    win_keep_bytes(buf)
+    .Some(rid)
+}
+
+priv fn win_own_integrity_rid() -> Option<u32> needs { std.Unsafe, WinKernel, WinAdvapi } {
+    win_token_integrity_rid(WinKernel.get_current_process())
+}
+
+priv fn win_integrity_rid_for_pid(pid: u32) -> Option<u32> needs { std.Unsafe, WinKernel, WinAdvapi } {
+    if pid == 0 { return .None }
+    let handle = WinKernel.open_process(WIN_PROCESS_QUERY_LIMITED_INFO, 0, pid)
+    if handle == 0 { return .None }
+    let rid = win_token_integrity_rid(handle)
+    let _ = WinKernel.close_handle(handle)
+    rid
+}
+
+priv fn win_target_is_higher_integrity(pid: u32, own_rid: Option<u32>) -> bool needs { std.Unsafe, WinKernel, WinAdvapi } {
+    let .Some(own) = own_rid else { return true }
+    let .Some(target) = win_integrity_rid_for_pid(pid) else { return true }
+    target > own
+}
+
+priv fn win_target_is_higher_integrity_cached(
+    pid: u32,
+    own_rid: Option<u32>,
+    mut cache: Map<u32, Option<u32>>,
+) -> bool needs { std.Unsafe, WinKernel, WinAdvapi } {
+    let .Some(own) = own_rid else { return true }
+    if cache.get_view(pid) is .Some(cached) {
+        let .Some(target) = cached else { return true }
+        return target > own
+    }
+    let rid = win_integrity_rid_for_pid(pid)
+    cache.insert(pid, rid)
+    let .Some(target) = rid else { return true }
+    target > own
+}
+
+/// True when the window's process has higher integrity than ours, or is unreadable (fail closed).
+pub fn integrity_differs(hwnd: u64) -> bool needs { std.Unsafe, WinUser, WinKernel, WinAdvapi } {
+    if hwnd == 0 || WinUser.is_window(hwnd) == 0 {
+        return true
+    }
+    let pid = win_pid_for_hwnd(hwnd)
+    win_target_is_higher_integrity(pid, win_own_integrity_rid())
+}
+
+priv fn win_build_window_info(
+    hwnd: u64,
+    fg: u64,
+    own_rid: Option<u32>,
+    mut rid_cache: Map<u32, Option<u32>>,
+    mut proc_cache: Map<u32, WinProcNames>,
+    use_cache: bool,
+) -> Option<WindowInfo> needs { std.Unsafe, WinUser, WinKernel, WinAdvapi, WinDwm } {
+    if WinUser.is_window_visible(hwnd) == 0 || win_is_cloaked(hwnd) {
+        return .None
+    }
+    let title = win_window_title(hwnd)
+    if title.trim().is_empty() {
+        return .None
+    }
+    let .Some(rect) = get_window_rect_opt(hwnd) else { return .None }
+    let pid = win_pid_for_hwnd(hwnd)
+    let names = if use_cache {
+        if proc_cache.get_view(pid) is .Some(cached) {
+            WinProcNames { process: cached.process.clone(), path: cached.path.clone() }
+        } else {
+            let fresh = win_process_names_for_pid(pid)
+            let ret = WinProcNames { process: fresh.process.clone(), path: fresh.path.clone() }
+            proc_cache.insert(pid, move fresh)
+            ret
+        }
+    } else {
+        win_process_names_for_pid(pid)
+    }
+    let elevated = if use_cache {
+        win_target_is_higher_integrity_cached(pid, own_rid, mut rid_cache)
+    } else {
+        win_target_is_higher_integrity(pid, own_rid)
+    }
+    .Some(WindowInfo {
+        hwnd,
+        pid,
+        process: names.process,
+        process_path: names.path,
+        title,
+        rect,
+        foreground: hwnd == fg,
+        minimized: WinUser.is_iconic(hwnd) != 0,
+        maximized: WinUser.is_zoomed(hwnd) != 0,
+        elevated,
+    })
+}
+
+/// Named, visible, uncloaked top-level windows in exact Z-order (front to back).
+pub fn list_windows() -> Vec<WindowInfo> needs { std.Unsafe, WinUser, WinKernel, WinAdvapi, WinDwm } {
+    let _ = enable_dpi_awareness()
+    let own_rid = win_own_integrity_rid()
+    let fg = WinUser.get_foreground_window()
+    let rid_cache: Map<u32, Option<u32>> = Map.new()
+    let proc_cache: Map<u32, WinProcNames> = Map.new()
+    let seen: Set<u64> = Set.new()
+    let out: Vec<WindowInfo> = []
+
+    let hwnd = WinUser.get_top_window(0)
+    let steps: u64 = 0
+    while hwnd != 0 && steps < WIN_MAX_WINDOW_WALK {
+        if seen.insert(hwnd) {
+            if win_build_window_info(hwnd, fg, own_rid, mut rid_cache, mut proc_cache, true) is .Some(info) {
+                out.push(move info)
+            }
+        }
+        hwnd = WinUser.get_window(hwnd, WIN_GW_HWNDNEXT)
+        steps += 1
+    }
+    out
+}
+
+/// Fresh facts for a live top-level window, or `.None` if gone, child, or hidden.
+pub fn get_window_info(hwnd: u64) -> Option<WindowInfo> needs { std.Unsafe, WinUser, WinKernel, WinAdvapi, WinDwm } {
+    let _ = enable_dpi_awareness()
+    if hwnd == 0 || WinUser.is_window(hwnd) == 0 {
+        return .None
+    }
+    let root = WinUser.get_ancestor(hwnd, WIN_GA_ROOT)
+    if root == 0 || root != hwnd {
+        return .None
+    }
+    let rid_cache: Map<u32, Option<u32>> = Map.new()
+    let proc_cache: Map<u32, WinProcNames> = Map.new()
+    win_build_window_info(hwnd, WinUser.get_foreground_window(), win_own_integrity_rid(), mut rid_cache, mut proc_cache, false)
+}
+
+/// Root top-level window under a physical screen point, or `.None`.
+pub fn window_at_point(screen_x: i32, screen_y: i32) -> Option<u64> needs { WinUser, WinKernel } {
+    let _ = enable_dpi_awareness()
+    let pt = WinPoint { x: screen_x, y: screen_y }
+    let found = WinUser.window_from_point(move pt)
+    if found == 0 { return .None }
+    let root = WinUser.get_ancestor(found, WIN_GA_ROOT)
+    let target = if root != 0 { root } else { found }
+    if target == 0 { .None } else { .Some(target) }
+}
+
+priv fn win_request_foreground(hwnd: u64) needs { WinUser, WinKernel } {
+    let fg = WinUser.get_foreground_window()
+    let current_thread = WinKernel.get_current_thread_id()
+    let dummy_pid: u32 = 0
+    let target_thread = WinUser.get_window_thread_process_id(hwnd, mut dummy_pid)
+    let fg_thread = if fg != 0 { WinUser.get_window_thread_process_id(fg, mut dummy_pid) } else { 0u32 }
+
+    let attached_fg = false
+    let attached_target = false
+
+    if fg_thread != 0 && fg_thread != current_thread {
+        if WinUser.attach_thread_input(current_thread, fg_thread, 1) != 0 {
+            attached_fg = true
+        }
+    }
+    if target_thread != 0 && target_thread != current_thread && target_thread != fg_thread {
+        if WinUser.attach_thread_input(current_thread, target_thread, 1) != 0 {
+            attached_target = true
+        }
+    }
+
+    let _ = WinUser.bring_window_to_top(hwnd)
+    let _ = WinUser.set_foreground_window(hwnd)
+
+    if attached_target {
+        let _ = WinUser.attach_thread_input(current_thread, target_thread, 0)
+    }
+    if attached_fg {
+        let _ = WinUser.attach_thread_input(current_thread, fg_thread, 0)
+    }
+}
+
+priv fn win_elapsed_ns(since_ns: u64) -> u64 {
+    let now = std.perf.now_ns()
+    if now >= since_ns { now - since_ns } else { 0 }
+}
+
+/// Restore and foreground a window through the normal input queue, polling up to `timeout_ms`.
+pub fn activate_window(hwnd: u64, timeout_ms: u64) -> bool needs { std.Unsafe, WinUser, WinKernel, WinAdvapi } {
+    if hwnd == 0 || WinUser.is_window(hwnd) == 0 {
+        return false
+    }
+    if WinUser.get_foreground_window() == hwnd {
+        return true
+    }
+    if integrity_differs(hwnd) {
+        return false
+    }
+    if WinUser.is_iconic(hwnd) != 0 {
+        let _ = WinUser.show_window(hwnd, WIN_SW_RESTORE)
+    }
+    let clamped_ms = if timeout_ms > 3_600_000 { 3_600_000u64 } else { timeout_ms }
+    let timeout_ns = clamped_ms * 1_000_000u64
+    let start_ns = std.perf.now_ns()
+
+    loop {
+        if WinUser.get_foreground_window() == hwnd {
+            return true
+        }
+        win_request_foreground(hwnd)
+        let settle_start = std.perf.now_ns()
+        loop {
+            if WinUser.get_foreground_window() == hwnd {
+                return true
+            }
+            if win_elapsed_ns(start_ns) >= timeout_ns || win_elapsed_ns(settle_start) >= 80_000_000u64 {
+                break
+            }
+            WinKernel.sleep_ms(8u32)
+        }
+        if win_elapsed_ns(start_ns) >= timeout_ns {
+            return WinUser.get_foreground_window() == hwnd
+        }
+    }
+}
+
+/// Verify `hwnd` is foreground, optionally activating it when `allow_activate` is true.
+pub fn ensure_foreground(hwnd: u64, allow_activate: bool) -> (bool, str) needs { std.Unsafe, WinUser, WinKernel, WinAdvapi } {
+    if is_foreground(hwnd) {
+        return (true, "OK")
+    }
+    if !allow_activate {
+        return (false, "NEEDS_FOREGROUND")
+    }
+    if activate_window(hwnd, 800) {
+        return (true, "ACTIVATED")
+    }
+    (false, "ACTIVATION_FAILED")
+}
+
+/// Best-effort check for locked/logon/UAC desktop or an inaccessible input desktop.
+pub fn is_secure_desktop() -> bool needs { WinUser, WinKernel } {
+    WinKernel.set_last_error(0u32)
+    let desktop = WinUser.open_input_desktop(0u32, 0, WIN_DESKTOP_READOBJECTS)
+    if desktop == 0 {
+        return WinKernel.get_last_error() == WIN_ERROR_ACCESS_DENIED
+    }
+    let buf: Vec<u16> = Vec.filled(256, 0u16)
+    let needed: u32 = 0
+    let ok = WinUser.get_user_object_info_w(desktop, WIN_UOI_NAME, mut buf.slice_mut(0, 256), 512u32, mut needed)
+    let _ = WinUser.close_desktop(desktop)
+    if ok != 0 {
+        let name = utf16_to_utf8(buf.view_of())
+        if !name.is_empty() && ascii_lower(name) != "default" {
+            return true
+        }
+    }
+    let fg = WinUser.get_foreground_window()
+    if fg == 0 {
+        return false
+    }
+    let pid = win_pid_for_hwnd(fg)
+    let names = win_process_names_for_pid(pid)
+    let lower = ascii_lower(names.process)
+    lower == "logonui.exe" || lower == "consent.exe" || lower == "lockapp.exe"
+}
+
+/// Manage a live, same-or-lower integrity window (`move`, `resize`, `minimize`, `maximize`, `restore`, `focus`, `close`).
+pub fn window_manage(
+    hwnd: u64,
+    op: str,
+    x: Option<i32>,
+    y: Option<i32>,
+    w: Option<i32>,
+    h: Option<i32>,
+) -> bool needs { std.Unsafe, WinUser, WinKernel, WinAdvapi } {
+    if !is_window(hwnd) || integrity_differs(hwnd) {
+        return false
+    }
+    let cmd = ascii_lower(op)
+    if cmd == "move" {
+        if x.is_none() && y.is_none() {
+            return false
+        }
+        let _ = enable_dpi_awareness()
+        let cur = get_window_rect_opt(hwnd)
+        let nx = match x {
+            .Some(v) => v
+            .None => match cur {
+                .Some(r) => r.x
+                .None => return false
+            }
+        }
+        let ny = match y {
+            .Some(v) => v
+            .None => match cur {
+                .Some(r) => r.y
+                .None => return false
+            }
+        }
+        return WinUser.set_window_pos(hwnd, 0i64, nx, ny, 0, 0, WIN_SWP_NOSIZE | WIN_SWP_NOZORDER) != 0
+    }
+    if cmd == "resize" {
+        if w.is_none() && h.is_none() {
+            return false
+        }
+        let _ = enable_dpi_awareness()
+        let cur = get_window_rect_opt(hwnd)
+        let nw = match w {
+            .Some(v) => v
+            .None => match cur {
+                .Some(r) => r.w
+                .None => return false
+            }
+        }
+        let nh = match h {
+            .Some(v) => v
+            .None => match cur {
+                .Some(r) => r.h
+                .None => return false
+            }
+        }
+        if nw <= 0 || nh <= 0 {
+            return false
+        }
+        return WinUser.set_window_pos(hwnd, 0i64, 0, 0, nw, nh, WIN_SWP_NOMOVE | WIN_SWP_NOZORDER) != 0
+    }
+    if cmd == "minimize" {
+        let _ = WinUser.show_window(hwnd, WIN_SW_MINIMIZE)
+        return true
+    }
+    if cmd == "maximize" {
+        let _ = WinUser.show_window(hwnd, WIN_SW_MAXIMIZE)
+        return true
+    }
+    if cmd == "restore" {
+        let _ = WinUser.show_window(hwnd, WIN_SW_RESTORE)
+        return true
+    }
+    if cmd == "focus" {
+        return activate_window(hwnd, 800)
+    }
+    if cmd == "close" {
+        return WinUser.post_message_w(hwnd, WIN_WM_CLOSE, 0u64, 0i64) != 0
+    }
+    false
+}
+
+// ============================================================================
+// Inline unit & live Win32 tests
+// ============================================================================
+
+test "enable_dpi_awareness enables per-monitor-v2 DPI" {
+    provide { WinUser, WinKernel } {
+        assert enable_dpi_awareness()
+        assert enable_dpi_awareness()
+    }
+}
+
+test "is_window rejects zero handle and get_foreground_hwnd returns u64" {
+    provide { WinUser } {
+        assert !is_window(0)
+        assert !is_foreground(0)
+        let fg = get_foreground_hwnd()
+        if fg != 0 {
+            assert is_window(fg)
+            assert is_foreground(fg)
+        }
+    }
+}
+
+test "list_windows enumerates visible windows with valid metadata" {
+    provide { std.Unsafe, WinUser, WinKernel, WinAdvapi, WinDwm } {
+        let wins = list_windows()
+        let fg_count: u64 = 0
+        // Every returned window must have non-zero hwnd, non-empty title, and positive rect.
+        for w in wins {
+            assert w.hwnd != 0
+            assert !w.title.trim().is_empty()
+            assert w.rect.w > 0 && w.rect.h > 0
+            if !w.process_path.is_empty() {
+                assert !w.process.is_empty()
+                assert w.process_path.ends_with(w.process)
+            }
+            if w.foreground {
+                fg_count += 1
+            }
+        }
+        assert fg_count <= 1
+        if wins.len() > 0 {
+            let first = wins[0]
+            assert is_window(first.hwnd)
+            if first.pid != 0 {
+                let start_t = process_start_time(first.pid)
+                assert start_t >= 0u64
+            }
+            let info_opt = get_window_info(first.hwnd)
+            assert info_opt.is_some()
+        }
+        assert integrity_differs(0)
+        assert !window_manage(0, "focus", .None, .None, .None, .None)
+    }
+}
+
+test "own token integrity RID and process names work on current process" {
+    provide { std.Unsafe, WinKernel, WinAdvapi } {
+        let own = win_own_integrity_rid()
+        assert own.is_some()
+        let .Some(rid) = own else { assert false; return }
+        // Valid Windows integrity levels span 0x0000 (Untrusted) .. 0x5000 (Protected).
+        assert rid >= 0x1000u32 && rid <= 0x5000u32
+        let self_pid = WinKernel.get_current_process_id()
+        assert self_pid != 0u32
+        assert !win_target_is_higher_integrity(self_pid, own)
+        let names = win_process_names_for_pid(self_pid)
+        assert !names.path.is_empty()
+        assert !names.process.is_empty()
+        assert names.path.ends_with(names.process)
+        assert ascii_lower(names.process).ends_with(".exe")
+    }
+}
+
+test "path basename, rect, foreground, window_at_point, secure desktop, and manage guards" {
+    assert win_path_basename(r"C:\Windows\System32\notepad.exe") == "notepad.exe"
+    assert win_path_basename("a/b/tool.exe") == "tool.exe"
+    assert win_path_basename("plain.exe") == "plain.exe"
+    assert win_path_basename("") == ""
+
+    provide { std.Unsafe, WinUser, WinKernel, WinAdvapi } {
+        assert get_window_rect_opt(0).is_none()
+        let (ok1, reason1) = ensure_foreground(0, false)
+        assert !ok1 && reason1 == "NEEDS_FOREGROUND"
+        let (ok2, reason2) = ensure_foreground(0, true)
+        assert !ok2 && reason2 == "ACTIVATION_FAILED"
+        if window_at_point(0, 0) is .Some(h) {
+            assert is_window(h)
+        }
+        let sec = is_secure_desktop()
+        assert sec == true || sec == false
+        assert !window_manage(0, "move", .Some(10), .Some(10), .None, .None)
+        assert !window_manage(0, "resize", .None, .None, .Some(100), .Some(100))
+        assert !window_manage(0, "unknown", .None, .None, .None, .None)
+    }
+}
+
+test "process_start_time returns non-zero for current process" {
+    provide { WinKernel } {
+        assert process_start_time(0) == 0
+        let self_pid = WinKernel.get_current_process_id()
+        assert process_start_time(self_pid) > 0
+    }
+}

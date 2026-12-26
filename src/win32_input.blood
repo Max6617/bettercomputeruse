@@ -1,0 +1,803 @@
+/// Pure Blood Win32 pointer, drag, scroll, hover, keyboard chord, and Unicode text injection.
+namespace bcu
+
+priv const INPUT_SM_CXSCREEN: i32 = 0
+priv const INPUT_SM_CYSCREEN: i32 = 1
+priv const INPUT_SM_XVIRTUALSCREEN: i32 = 76
+priv const INPUT_SM_YVIRTUALSCREEN: i32 = 77
+priv const INPUT_SM_CXVIRTUALSCREEN: i32 = 78
+priv const INPUT_SM_CYVIRTUALSCREEN: i32 = 79
+
+priv const INPUT_VK_BACK: u16 = 0x08
+priv const INPUT_VK_TAB: u16 = 0x09
+priv const INPUT_VK_RETURN: u16 = 0x0D
+priv const INPUT_VK_SHIFT: u16 = 0x10
+priv const INPUT_VK_CONTROL: u16 = 0x11
+priv const INPUT_VK_MENU: u16 = 0x12
+priv const INPUT_VK_ESCAPE: u16 = 0x1B
+priv const INPUT_VK_SPACE: u16 = 0x20
+priv const INPUT_VK_PRIOR: u16 = 0x21
+priv const INPUT_VK_NEXT: u16 = 0x22
+priv const INPUT_VK_END: u16 = 0x23
+priv const INPUT_VK_HOME: u16 = 0x24
+priv const INPUT_VK_LEFT: u16 = 0x25
+priv const INPUT_VK_UP: u16 = 0x26
+priv const INPUT_VK_RIGHT: u16 = 0x27
+priv const INPUT_VK_DOWN: u16 = 0x28
+priv const INPUT_VK_INSERT: u16 = 0x2D
+priv const INPUT_VK_DELETE: u16 = 0x2E
+priv const INPUT_VK_F4: u16 = 0x73
+
+priv const INPUT_KEYEVENTF_EXTENDEDKEY: u32 = 0x0001
+priv const INPUT_KEYEVENTF_KEYUP: u32 = 0x0002
+priv const INPUT_KEYEVENTF_UNICODE: u32 = 0x0004
+
+priv const INPUT_MOUSEEVENTF_MOVE: u32 = 0x0001
+priv const INPUT_MOUSEEVENTF_LEFTDOWN: u32 = 0x0002
+priv const INPUT_MOUSEEVENTF_LEFTUP: u32 = 0x0004
+priv const INPUT_MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008
+priv const INPUT_MOUSEEVENTF_RIGHTUP: u32 = 0x0010
+priv const INPUT_MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020
+priv const INPUT_MOUSEEVENTF_MIDDLEUP: u32 = 0x0040
+priv const INPUT_MOUSEEVENTF_WHEEL: u32 = 0x0800
+priv const INPUT_MOUSEEVENTF_HWHEEL: u32 = 0x1000
+priv const INPUT_MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000
+priv const INPUT_MOUSEEVENTF_ABSOLUTE: u32 = 0x8000
+
+priv const INPUT_WHEEL_DELTA: i32 = 120
+priv const INPUT_MAX_TEXT_UNITS: u64 = 4000
+priv const INPUT_TEXT_BATCH_EVENTS: u64 = 128
+priv const INPUT_DPI_CONTEXT_PMV2: i64 = -4
+
+@derive(Copy, Eq)
+priv enum InputKeyTarget {
+    FixedVk(u16)
+    ScanChar(u16)
+}
+
+priv struct InputParsedChord {
+    has_ctrl: bool
+    has_alt: bool
+    has_shift: bool
+    target: InputKeyTarget
+    orig_token: str
+}
+
+// ============================================================================
+// Pure validation, coordinate math, chord parsing, and text encoding helpers
+// ============================================================================
+
+priv fn input_normalize_axis(position: i32, extent: i32) -> i32 {
+    if extent <= 1 {
+        return 0i32
+    }
+    let pos: i64 = position.to_i64()
+    let denom: i64 = (extent - 1).to_i64()
+    let num: i64 = pos * 65535i64 + (denom / 2i64)
+    if num >= 0i64 {
+        (num / denom).to_i32()
+    } else {
+        let q = num / denom
+        let r = num % denom
+        if r != 0i64 { (q - 1i64).to_i32() } else { q.to_i32() }
+    }
+}
+
+priv fn input_point_in_bounds(x: i32, y: i32, vx: i32, vy: i32, vw: i32, vh: i32) -> bool {
+    if vw <= 0 || vh <= 0 {
+        return false
+    }
+    let xi = x.to_i64()
+    let yi = y.to_i64()
+    let vxi = vx.to_i64()
+    let vyi = vy.to_i64()
+    let vwi = vw.to_i64()
+    let vhi = vh.to_i64()
+    xi >= vxi && xi < vxi + vwi && yi >= vyi && yi < vyi + vhi
+}
+
+priv fn input_mouse_button_flags(button: str) -> (u32, u32) fails { HarnessError } {
+    let low = ascii_lower(button)
+    if low == "left" {
+        return (INPUT_MOUSEEVENTF_LEFTDOWN, INPUT_MOUSEEVENTF_LEFTUP)
+    }
+    if low == "right" {
+        return (INPUT_MOUSEEVENTF_RIGHTDOWN, INPUT_MOUSEEVENTF_RIGHTUP)
+    }
+    if low == "middle" {
+        return (INPUT_MOUSEEVENTF_MIDDLEDOWN, INPUT_MOUSEEVENTF_MIDDLEUP)
+    }
+    fail HarnessError.new("BAD_ARGS", "button must be 'left', 'right', or 'middle'")
+}
+
+priv fn input_validate_click_params(button: str, clicks: u32) -> (u32, u32) fails { HarnessError } {
+    let flags = input_mouse_button_flags(button)?
+    if clicks < 1 || clicks > 3 {
+        fail HarnessError.new("BAD_ARGS", "clicks must be 1, 2, or 3")
+    }
+    flags
+}
+
+priv fn input_validate_drag_params(button: str, duration_ms: u32, steps: u32) -> (u32, u32) fails { HarnessError } {
+    let flags = input_mouse_button_flags(button)?
+    if duration_ms < 40 || duration_ms > 3000 {
+        fail HarnessError.new("BAD_ARGS", "duration_ms must be between 40 and 3000")
+    }
+    if steps < 2 || steps > 100 {
+        fail HarnessError.new("BAD_ARGS", "steps must be between 2 and 100")
+    }
+    flags
+}
+
+priv fn input_scroll_params(direction: str, amount: i32) -> (u32, i32) fails { HarnessError } {
+    let low = ascii_lower(direction)
+    let (flag, sign): (u32, i32) = if low == "up" {
+        (INPUT_MOUSEEVENTF_WHEEL, 1i32)
+    } else if low == "down" {
+        (INPUT_MOUSEEVENTF_WHEEL, -1i32)
+    } else if low == "right" {
+        (INPUT_MOUSEEVENTF_HWHEEL, 1i32)
+    } else if low == "left" {
+        (INPUT_MOUSEEVENTF_HWHEEL, -1i32)
+    } else {
+        fail HarnessError.new("BAD_ARGS", "direction must be 'up', 'down', 'left', or 'right'")
+    }
+    if amount < 1 || amount > 50 {
+        fail HarnessError.new("BAD_ARGS", "amount must be between 1 and 50")
+    }
+    (flag, sign * INPUT_WHEEL_DELTA * amount)
+}
+
+priv fn input_is_extended_vk(vk: u16) -> bool {
+    vk == INPUT_VK_PRIOR
+        || vk == INPUT_VK_NEXT
+        || vk == INPUT_VK_END
+        || vk == INPUT_VK_HOME
+        || vk == INPUT_VK_LEFT
+        || vk == INPUT_VK_UP
+        || vk == INPUT_VK_RIGHT
+        || vk == INPUT_VK_DOWN
+        || vk == INPUT_VK_INSERT
+        || vk == INPUT_VK_DELETE
+}
+
+priv fn input_is_forbidden_token(low: str) -> bool {
+    low == "win"
+        || low == "windows"
+        || low == "super"
+        || low == "meta"
+        || low == "cmd"
+        || low == "command"
+        || low == "os"
+        || low == "lwin"
+        || low == "rwin"
+        || low == "leftwin"
+        || low == "rightwin"
+        || low == "winleft"
+        || low == "winright"
+        || low == "windowskey"
+        || low == "winkey"
+}
+
+priv fn input_named_key_vk(low: str) -> Option<u16> {
+    if low == "enter" || low == "return" { return .Some(INPUT_VK_RETURN) }
+    if low == "esc" || low == "escape" { return .Some(INPUT_VK_ESCAPE) }
+    if low == "tab" { return .Some(INPUT_VK_TAB) }
+    if low == "space" { return .Some(INPUT_VK_SPACE) }
+    if low == "delete" || low == "del" { return .Some(INPUT_VK_DELETE) }
+    if low == "backspace" || low == "back" { return .Some(INPUT_VK_BACK) }
+    if low == "left" { return .Some(INPUT_VK_LEFT) }
+    if low == "up" { return .Some(INPUT_VK_UP) }
+    if low == "right" { return .Some(INPUT_VK_RIGHT) }
+    if low == "down" { return .Some(INPUT_VK_DOWN) }
+    if low == "home" { return .Some(INPUT_VK_HOME) }
+    if low == "end" { return .Some(INPUT_VK_END) }
+    if low == "pageup" || low == "pgup" { return .Some(INPUT_VK_PRIOR) }
+    if low == "pagedown" || low == "pgdn" { return .Some(INPUT_VK_NEXT) }
+    if low == "insert" || low == "ins" { return .Some(INPUT_VK_INSERT) }
+    if low == "f1" { return .Some(0x70u16) }
+    if low == "f2" { return .Some(0x71u16) }
+    if low == "f3" { return .Some(0x72u16) }
+    if low == "f4" { return .Some(0x73u16) }
+    if low == "f5" { return .Some(0x74u16) }
+    if low == "f6" { return .Some(0x75u16) }
+    if low == "f7" { return .Some(0x76u16) }
+    if low == "f8" { return .Some(0x77u16) }
+    if low == "f9" { return .Some(0x78u16) }
+    if low == "f10" { return .Some(0x79u16) }
+    if low == "f11" { return .Some(0x7Au16) }
+    if low == "f12" { return .Some(0x7Bu16) }
+    .None
+}
+
+priv fn input_punct_name_char(low: str) -> Option<u16> {
+    if low == "plus" { return .Some('+') }
+    if low == "minus" { return .Some('-') }
+    if low == "comma" { return .Some(',') }
+    if low == "period" || low == "dot" { return .Some('.') }
+    if low == "slash" { return .Some('/') }
+    if low == "backslash" { return .Some('\\') }
+    if low == "semicolon" { return .Some(';') }
+    if low == "equals" { return .Some('=') }
+    if low == "backtick" || low == "grave" { return .Some('`') }
+    if low == "bracketleft" { return .Some('[') }
+    if low == "bracketright" { return .Some(']') }
+    if low == "quote" { return .Some('\'') }
+    .None
+}
+
+priv fn input_check_forbidden_chord(vk: u16, has_ctrl: bool, has_alt: bool) fails { HarnessError } {
+    if vk == INPUT_VK_DELETE && has_ctrl && has_alt {
+        fail HarnessError.new("BAD_ARGS", "ctrl+alt+del is not allowed")
+    }
+    if vk == INPUT_VK_TAB && has_alt {
+        fail HarnessError.new("BAD_ARGS", "alt+tab is not allowed; use window management instead")
+    }
+    if vk == INPUT_VK_ESCAPE && (has_ctrl || has_alt) {
+        fail HarnessError.new("BAD_ARGS", "control/alt+escape chords are not allowed")
+    }
+    if vk == INPUT_VK_F4 && has_alt {
+        fail HarnessError.new("BAD_ARGS", "alt+f4 is not allowed; use an explicit close action")
+    }
+}
+
+priv fn input_resolve_key_pure(token: str) -> InputKeyTarget fails { HarnessError } {
+    let low = ascii_lower(token)
+    if input_named_key_vk(low) is .Some(vk) {
+        return .FixedVk(vk)
+    }
+    if input_punct_name_char(low) is .Some(ch) {
+        return .ScanChar(ch)
+    }
+    if !token.is_empty() {
+        let dec = std.text.decode_char(token, 0)
+        if dec.len == token.len() {
+            let single_cp = dec.c
+            if single_cp >= 'a' && single_cp <= 'z' {
+                return .FixedVk((single_cp - 32u32).to_u16())
+            }
+            if single_cp >= 'A' && single_cp <= 'Z' {
+                return .FixedVk(single_cp.to_u16())
+            }
+            if single_cp >= '0' && single_cp <= '9' {
+                return .FixedVk(single_cp.to_u16())
+            }
+            if single_cp < 0x20u32 || single_cp == 0x7Fu32 || (single_cp >= 0x80u32 && single_cp <= 0x9Fu32) || single_cp > 0xFFFFu32 {
+                fail HarnessError.new("BAD_ARGS", "unsupported key '$token'")
+            }
+            return .ScanChar(single_cp.to_u16())
+        }
+    }
+    fail HarnessError.new("BAD_ARGS", "unsupported key '$token'")
+}
+
+priv fn input_parse_chord_pure(keys_list: Vec<str>) -> InputParsedChord fails { HarnessError } {
+    if keys_list.is_empty() {
+        fail HarnessError.new("BAD_ARGS", "empty key chord")
+    }
+    let has_ctrl = false
+    let has_alt = false
+    let has_shift = false
+    let key_token: Option<str> = .None
+    for i in 0..keys_list.len() {
+        let tok = keys_list[i].trim()
+        if tok.is_empty() {
+            fail HarnessError.new("BAD_ARGS", "empty token in key chord")
+        }
+        let low = ascii_lower(tok)
+        if input_is_forbidden_token(low) {
+            fail HarnessError.new("BAD_ARGS", "the '$tok' key is not allowed")
+        }
+        if low == "ctrl" || low == "control" {
+            has_ctrl = true
+            continue
+        }
+        if low == "alt" {
+            has_alt = true
+            continue
+        }
+        if low == "shift" {
+            has_shift = true
+            continue
+        }
+        if key_token.is_some() {
+            fail HarnessError.new("BAD_ARGS", "send_keys accepts one non-modifier key per chord")
+        }
+        key_token = .Some(move tok)
+    }
+    let .Some(final_tok) = key_token else {
+        fail HarnessError.new("BAD_ARGS", "key chord needs a non-modifier key")
+    }
+    let target = input_resolve_key_pure(final_tok)?
+    if target is .FixedVk(vk) {
+        input_check_forbidden_chord(vk, has_ctrl, has_alt)?
+    }
+    InputParsedChord {
+        has_ctrl,
+        has_alt,
+        has_shift,
+        target,
+        orig_token: final_tok,
+    }
+}
+
+priv fn input_hex4(cp: u32) -> str {
+    let hex: [u8; 16] = b"0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_byte(hex[((cp >> 12u32) & 0xFu32).to_u64()])
+    out.push_byte(hex[((cp >> 8u32) & 0xFu32).to_u64()])
+    out.push_byte(hex[((cp >> 4u32) & 0xFu32).to_u64()])
+    out.push_byte(hex[(cp & 0xFu32).to_u64()])
+    out.to_str() ?? "0000"
+}
+
+priv fn input_text_code_units(text: str) -> Vec<u16> fails { HarnessError } {
+    let normalized = text.replace("\r\n", "\n")
+    let unit_count: u64 = 0
+    for cp in normalized.chars() {
+        if cp != 0x0Au32 {
+            if cp < 0x20u32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32) {
+                fail HarnessError.new(
+                    "BAD_ARGS",
+                    "unsupported control character U+${input_hex4(cp)}; only newlines are accepted by send_text",
+                )
+            }
+        }
+        if cp <= 0xFFFFu32 {
+            unit_count += 1
+        } else {
+            unit_count += 2
+        }
+    }
+    if unit_count > INPUT_MAX_TEXT_UNITS {
+        fail HarnessError.new(
+            "BAD_ARGS",
+            "text is $unit_count UTF-16 code units; the limit is $INPUT_MAX_TEXT_UNITS",
+        )
+    }
+    let units: Vec<u16> = Vec.with_capacity(unit_count)
+    for cp in normalized.chars() {
+        if cp <= 0xFFFFu32 {
+            units.push(cp.to_u16())
+        } else {
+            let v = cp - 0x10000u32
+            units.push((0xD800u32 + (v >> 10u32)).to_u16())
+            units.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    units
+}
+
+// ============================================================================
+// Public pure validation & parsing API (Module 3)
+// ============================================================================
+
+pub fn parse_chord_string(raw: str) -> Vec<str> fails { HarnessError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail HarnessError.new("BAD_ARGS", "empty key chord")
+    }
+    let tokens: Vec<str> = []
+    if trimmed.ends_with("++") {
+        let prefix_len = trimmed.len() - 2
+        if prefix_len == 0 {
+            fail HarnessError.new("BAD_ARGS", "empty token in key chord")
+        }
+        let prefix = trimmed[0..prefix_len].clone()
+        let parts = prefix.split("+")
+        for i in 0..parts.len() {
+            let tok = parts[i].trim()
+            if tok.is_empty() {
+                fail HarnessError.new("BAD_ARGS", "empty token in key chord")
+            }
+            tokens.push(move tok)
+        }
+        tokens.push("+")
+    } else {
+        let parts = trimmed.split("+")
+        for i in 0..parts.len() {
+            let tok = parts[i].trim()
+            if tok.is_empty() {
+                fail HarnessError.new("BAD_ARGS", "empty token in key chord")
+            }
+            tokens.push(move tok)
+        }
+    }
+    tokens
+}
+
+pub fn validate_keys(keys_list: Vec<str>) fails { HarnessError } {
+    let _ = input_parse_chord_pure(keys_list)?
+}
+
+pub fn validate_text(text: str) fails { HarnessError } {
+    let _ = input_text_code_units(text)?
+}
+
+// ============================================================================
+// Win32 injection helpers
+// ============================================================================
+
+priv fn input_ensure_dpi_awareness() needs { WinUser, WinKernel } {
+    WinKernel.set_last_error(0u32)
+    let _ = WinUser.set_process_dpi_awareness_context(INPUT_DPI_CONTEXT_PMV2)
+}
+
+priv fn input_virtual_screen() -> (i32, i32, i32, i32) needs { WinUser } {
+    let left = WinUser.get_system_metrics(INPUT_SM_XVIRTUALSCREEN)
+    let top = WinUser.get_system_metrics(INPUT_SM_YVIRTUALSCREEN)
+    let width = WinUser.get_system_metrics(INPUT_SM_CXVIRTUALSCREEN)
+    let height = WinUser.get_system_metrics(INPUT_SM_CYVIRTUALSCREEN)
+    if width <= 0 || height <= 0 {
+        let cx = WinUser.get_system_metrics(INPUT_SM_CXSCREEN)
+        let cy = WinUser.get_system_metrics(INPUT_SM_CYSCREEN)
+        return (0i32, 0i32, if cx > 0 { cx } else { 1i32 }, if cy > 0 { cy } else { 1i32 })
+    }
+    (left, top, width, height)
+}
+
+priv fn input_send_inputs(inputs: [WinInput]) needs { WinUser, WinKernel } fails { HarnessError } {
+    if inputs.len() == 0 {
+        return
+    }
+    WinKernel.set_last_error(0u32)
+    let count = inputs.len().to_u32()
+    let cb_size = std.mem.size_of<WinInput>().to_i32()
+    let sent = WinUser.send_input(count, inputs, cb_size)
+    if sent != count {
+        let err = WinKernel.get_last_error()
+        fail HarnessError.new(
+            "INPUT_FAILED",
+            "SendInput inserted $sent of $count events (winerror $err)",
+        )
+    }
+}
+
+priv fn input_move_cursor_verified(
+    x: i32,
+    y: i32,
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+    context_msg: str,
+) needs { WinUser, WinKernel } fails { HarnessError } {
+    if !input_point_in_bounds(x, y, vx, vy, vw, vh) {
+        fail HarnessError.new(
+            "BAD_ARGS",
+            "point ($x, $y) is outside the virtual desktop ($vx, $vy, $vw, $vh)",
+        )
+    }
+    WinKernel.set_last_error(0u32)
+    if WinUser.set_cursor_pos(x, y) == 0 {
+        let err = WinKernel.get_last_error()
+        fail HarnessError.new("INPUT_FAILED", "SetCursorPos($x, $y) failed (winerror $err)")
+    }
+    let nx = input_normalize_axis(x - vx, vw)
+    let ny = input_normalize_axis(y - vy, vh)
+    let move_ev: [WinInput; 1] = [WinInput.mouse(
+        nx,
+        ny,
+        0u32,
+        INPUT_MOUSEEVENTF_MOVE | INPUT_MOUSEEVENTF_ABSOLUTE | INPUT_MOUSEEVENTF_VIRTUALDESK,
+    )]
+    input_send_inputs(move_ev)?
+    let pt = WinPoint { x: 0i32, y: 0i32 }
+    if WinUser.get_cursor_pos(mut pt) == 0 {
+        let err = WinKernel.get_last_error()
+        fail HarnessError.new("INPUT_FAILED", "GetCursorPos failed (winerror $err)")
+    }
+    if pt.x != x || pt.y != y {
+        let _ = WinUser.set_cursor_pos(x, y)
+        if WinUser.get_cursor_pos(mut pt) == 0 {
+            let err = WinKernel.get_last_error()
+            fail HarnessError.new("INPUT_FAILED", "GetCursorPos failed (winerror $err)")
+        }
+    }
+    if pt.x != x || pt.y != y {
+        fail HarnessError.new(
+            "INPUT_FAILED",
+            "cursor landed at (${pt.x}, ${pt.y}) instead of ($x, $y); $context_msg",
+        )
+    }
+}
+
+priv fn input_send_inputs_best_effort(inputs: [WinInput]) needs { WinUser } {
+    if inputs.len() == 0 {
+        return
+    }
+    let count = inputs.len().to_u32()
+    let cb_size = std.mem.size_of<WinInput>().to_i32()
+    let _ = WinUser.send_input(count, inputs, cb_size)
+}
+
+priv fn input_release_mouse_quiet(up_flag: u32) needs { WinUser } {
+    let rel: [WinInput; 1] = [WinInput.mouse(0i32, 0i32, 0u32, up_flag)]
+    input_send_inputs_best_effort(rel)
+}
+
+priv fn input_press_mouse(down_flag: u32, up_flag: u32) needs { WinUser, WinKernel } fails { HarnessError } {
+    let pair: [WinInput; 2] = [
+        WinInput.mouse(0i32, 0i32, 0u32, down_flag),
+        WinInput.mouse(0i32, 0i32, 0u32, up_flag),
+    ]
+    try {
+        input_send_inputs(pair)?
+    } catch {
+        e => {
+            input_release_mouse_quiet(up_flag)
+            fail e
+        }
+    }
+}
+
+priv fn input_vk_event(vk: u16, down: bool) -> WinInput needs { WinUser } {
+    let scan: u16 = (WinUser.map_virtual_key_w(vk.to_u32(), 0u32) & 0xFFu32).to_u16()
+    let base_flags: u32 = if down { 0u32 } else { INPUT_KEYEVENTF_KEYUP }
+    let flags: u32 = if input_is_extended_vk(vk) {
+        base_flags | INPUT_KEYEVENTF_EXTENDEDKEY
+    } else {
+        base_flags
+    }
+    WinInput.keybd(vk, scan, flags)
+}
+
+priv fn input_tap_vk(vk: u16) needs { WinUser, WinKernel } fails { HarnessError } {
+    let down = input_vk_event(vk, true)
+    let up = input_vk_event(vk, false)
+    let pair: [WinInput; 2] = [down, up]
+    try {
+        input_send_inputs(pair)?
+    } catch {
+        e => {
+            let rel: [WinInput; 1] = [up]
+            input_send_inputs_best_effort(rel)
+            fail e
+        }
+    }
+}
+
+priv fn input_is_vk_held(vk: i32) -> bool needs { WinUser } {
+    let state: i16 = WinUser.get_async_key_state(vk)
+    (state.to_u16() & 0x8000u16) != 0u16
+}
+
+priv fn input_resolve_chord_win32(keys_list: Vec<str>) -> (Vec<u16>, u16) needs { WinUser } fails { HarnessError } {
+    let parsed = input_parse_chord_pure(keys_list)?
+    let (vk, needs_shift): (u16, bool) = match parsed.target {
+        .FixedVk(v) => (v, false),
+        .ScanChar(ch) => {
+            let scanned: i16 = WinUser.vk_key_scan_w(ch)
+            if scanned == -1i16 {
+                fail HarnessError.new(
+                    "BAD_ARGS",
+                    "key '${parsed.orig_token}' is not available on the current keyboard layout",
+                )
+            }
+            let raw_u16: u16 = scanned.to_u16()
+            let scanned_vk: u16 = raw_u16 & 0x00FFu16
+            let req: u16 = (raw_u16 >> 8u16) & 0x00FFu16
+            if (req & 0x0006u16) != 0u16 {
+                fail HarnessError.new(
+                    "BAD_ARGS",
+                    "key '${parsed.orig_token}' needs ctrl or alt on this layout; send its base key with explicit modifiers",
+                )
+            }
+            (scanned_vk, (req & 0x0001u16) != 0u16)
+        },
+    }
+    input_check_forbidden_chord(vk, parsed.has_ctrl, parsed.has_alt)?
+    let mod_vks: Vec<u16> = []
+    if parsed.has_ctrl {
+        mod_vks.push(INPUT_VK_CONTROL)
+    }
+    if parsed.has_alt {
+        mod_vks.push(INPUT_VK_MENU)
+    }
+    if parsed.has_shift || needs_shift {
+        mod_vks.push(INPUT_VK_SHIFT)
+    }
+    (mod_vks, vk)
+}
+
+// ============================================================================
+// Public Win32 input injection API (Module 3)
+// ============================================================================
+
+pub fn send_click(screen_x: i32, screen_y: i32, button: str, clicks: u32) needs { WinUser, WinKernel } fails { HarnessError } {
+    let (down_flag, up_flag) = input_validate_click_params(button, clicks)?
+    input_ensure_dpi_awareness()
+    let (vx, vy, vw, vh) = input_virtual_screen()
+    input_move_cursor_verified(screen_x, screen_y, vx, vy, vw, vh, "no button was pressed")?
+    for i in 0u32..clicks {
+        if i > 0u32 {
+            WinKernel.sleep_ms(60u32)
+        }
+        input_press_mouse(down_flag, up_flag)?
+    }
+}
+
+pub fn send_drag(
+    start_x: i32,
+    start_y: i32,
+    end_x: i32,
+    end_y: i32,
+    button: str,
+    duration_ms: u32,
+    steps: u32,
+) needs { WinUser, WinKernel } fails { HarnessError } {
+    let (down_flag, up_flag) = input_validate_drag_params(button, duration_ms, steps)?
+    input_ensure_dpi_awareness()
+    let (vx, vy, vw, vh) = input_virtual_screen()
+    if !input_point_in_bounds(start_x, start_y, vx, vy, vw, vh) {
+        fail HarnessError.new(
+            "BAD_ARGS",
+            "point ($start_x, $start_y) is outside the virtual desktop ($vx, $vy, $vw, $vh)",
+        )
+    }
+    if !input_point_in_bounds(end_x, end_y, vx, vy, vw, vh) {
+        fail HarnessError.new(
+            "BAD_ARGS",
+            "point ($end_x, $end_y) is outside the virtual desktop ($vx, $vy, $vw, $vh)",
+        )
+    }
+    input_move_cursor_verified(start_x, start_y, vx, vy, vw, vh, "drag did not start")?
+    let down_ev: [WinInput; 1] = [WinInput.mouse(0i32, 0i32, 0u32, down_flag)]
+    input_send_inputs(down_ev)?
+    let base_ms: u32 = duration_ms / steps
+    let rem_ms: u32 = duration_ms % steps
+    try {
+        for step in 1u32..=steps {
+            let (ix, iy): (i32, i32) = if step == steps {
+                (end_x, end_y)
+            } else {
+                let frac = step.to_f64() / steps.to_f64()
+                let xf = start_x.to_f64() + (end_x - start_x).to_f64() * frac
+                let yf = start_y.to_f64() + (end_y - start_y).to_f64() * frac
+                let rx = if xf >= 0.0 { (xf + 0.5).to_i32() } else { (xf - 0.5).to_i32() }
+                let ry = if yf >= 0.0 { (yf + 0.5).to_i32() } else { (yf - 0.5).to_i32() }
+                (rx, ry)
+            }
+            let step_ev: [WinInput; 1] = [WinInput.mouse(
+                input_normalize_axis(ix - vx, vw),
+                input_normalize_axis(iy - vy, vh),
+                0u32,
+                INPUT_MOUSEEVENTF_MOVE | INPUT_MOUSEEVENTF_ABSOLUTE | INPUT_MOUSEEVENTF_VIRTUALDESK,
+            )]
+            input_send_inputs(step_ev)?
+            let wait_ms = base_ms + if step <= rem_ms { 1u32 } else { 0u32 }
+            if wait_ms > 0u32 {
+                WinKernel.sleep_ms(wait_ms)
+            }
+        }
+    } catch {
+        e => {
+            input_release_mouse_quiet(up_flag)
+            fail e
+        }
+    }
+    let up_ev: [WinInput; 1] = [WinInput.mouse(0i32, 0i32, 0u32, up_flag)]
+    input_send_inputs(up_ev)?
+}
+
+pub fn send_scroll(screen_x: i32, screen_y: i32, direction: str, amount: i32) needs { WinUser, WinKernel } fails { HarnessError } {
+    let (wheel_flag, delta) = input_scroll_params(direction, amount)?
+    input_ensure_dpi_awareness()
+    let (vx, vy, vw, vh) = input_virtual_screen()
+    input_move_cursor_verified(screen_x, screen_y, vx, vy, vw, vh, "scroll did not start")?
+    let scroll_ev: [WinInput; 1] = [WinInput.mouse(0i32, 0i32, delta.to_u32(), wheel_flag)]
+    input_send_inputs(scroll_ev)?
+}
+
+pub fn send_hover(screen_x: i32, screen_y: i32) needs { WinUser, WinKernel } fails { HarnessError } {
+    input_ensure_dpi_awareness()
+    let (vx, vy, vw, vh) = input_virtual_screen()
+    if !input_point_in_bounds(screen_x, screen_y, vx, vy, vw, vh) {
+        fail HarnessError.new(
+            "BAD_ARGS",
+            "point ($screen_x, $screen_y) is outside the virtual desktop ($vx, $vy, $vw, $vh)",
+        )
+    }
+    let cur = WinPoint { x: 0i32, y: 0i32 }
+    if WinUser.get_cursor_pos(mut cur) != 0 && (cur.x != screen_x || cur.y != screen_y) {
+        let hover_steps: u32 = 4u32
+        for step in 1u32..hover_steps {
+            let frac = step.to_f64() / hover_steps.to_f64()
+            let xf = cur.x.to_f64() + (screen_x - cur.x).to_f64() * frac
+            let yf = cur.y.to_f64() + (screen_y - cur.y).to_f64() * frac
+            let ix = if xf >= 0.0 { (xf + 0.5).to_i32() } else { (xf - 0.5).to_i32() }
+            let iy = if yf >= 0.0 { (yf + 0.5).to_i32() } else { (yf - 0.5).to_i32() }
+            let step_ev: [WinInput; 1] = [WinInput.mouse(
+                input_normalize_axis(ix - vx, vw),
+                input_normalize_axis(iy - vy, vh),
+                0u32,
+                INPUT_MOUSEEVENTF_MOVE | INPUT_MOUSEEVENTF_ABSOLUTE | INPUT_MOUSEEVENTF_VIRTUALDESK,
+            )]
+            input_send_inputs(step_ev)?
+            WinKernel.sleep_ms(5u32)
+        }
+    }
+    input_move_cursor_verified(screen_x, screen_y, vx, vy, vw, vh, "hover did not land")?
+}
+
+pub fn send_keys(keys_list: Vec<str>) needs { WinUser, WinKernel } fails { HarnessError } {
+    let (mod_vks, vk) = input_resolve_chord_win32(keys_list)?
+    let owned: Vec<u16> = []
+    for i in 0..mod_vks.len() {
+        let mvk = mod_vks[i]
+        if !input_is_vk_held(mvk.to_i32()) {
+            owned.push(mvk)
+        }
+    }
+    let down_events: Vec<WinInput> = Vec.with_capacity(owned.len())
+    for i in 0..owned.len() {
+        down_events.push(input_vk_event(owned[i], true))
+    }
+    let up_events: Vec<WinInput> = Vec.with_capacity(owned.len())
+    let rev = owned.len()
+    while rev > 0 {
+        rev -= 1
+        up_events.push(input_vk_event(owned[rev], false))
+    }
+    if down_events.len() > 0 {
+        try {
+            input_send_inputs(down_events)?
+        } catch {
+            e => {
+                input_send_inputs_best_effort(up_events)
+                fail e
+            }
+        }
+    }
+    try {
+        input_tap_vk(vk)?
+    } catch {
+        e => {
+            if up_events.len() > 0 {
+                input_send_inputs_best_effort(up_events)
+            }
+            fail e
+        }
+    }
+    if up_events.len() > 0 {
+        input_send_inputs(up_events)?
+    }
+}
+
+pub fn send_text(text: str) needs { WinUser, WinKernel } fails { HarnessError } {
+    let units = input_text_code_units(text)?
+    if units.is_empty() {
+        return
+    }
+    let mod_vks: [i32; 9] = [0x11, 0xA2, 0xA3, 0x12, 0xA4, 0xA5, 0x10, 0xA0, 0xA1]
+    for i in 0..9u64 {
+        if input_is_vk_held(mod_vks[i]) {
+            fail HarnessError.new(
+                "INPUT_FAILED",
+                "a modifier key is currently held; refusing to type or release the user's key",
+            )
+        }
+    }
+    let events: Vec<WinInput> = Vec.with_capacity(units.len() * 2)
+    for i in 0..units.len() {
+        let unit = units[i]
+        if unit == 0x000Au16 {
+            events.push(input_vk_event(INPUT_VK_RETURN, true))
+            events.push(input_vk_event(INPUT_VK_RETURN, false))
+        } else {
+            events.push(WinInput.keybd(0u16, unit, INPUT_KEYEVENTF_UNICODE))
+            events.push(WinInput.keybd(0u16, unit, INPUT_KEYEVENTF_UNICODE | INPUT_KEYEVENTF_KEYUP))
+        }
+    }
+    let total = events.len()
+    let start: u64 = 0
+    while start < total {
+        let end = if start + INPUT_TEXT_BATCH_EVENTS < total {
+            start + INPUT_TEXT_BATCH_EVENTS
+        } else {
+            total
+        }
+        input_send_inputs(events.view_of()[start..end])?
+        start = end
+    }
+}

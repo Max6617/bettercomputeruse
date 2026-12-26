@@ -1,0 +1,952 @@
+/// Pure Blood Windows window capture (`PrintWindow` + zero-copy `CreateDIBSection`),
+/// password masking, tight-loop pixel diff & patch check, area downscaling,
+/// nearest-neighbor zoom crop, Set-of-Mark visual overlay renderer, and native PNG encoder.
+namespace bcu
+
+/// Result of comparing two same-size RGB images pixel-by-pixel.
+@derive(Copy, Show)
+pub struct PixelDiffResult {
+    pub resize_changed: bool
+    pub changed_pixels: u64
+    pub total_pixels: u64
+    pub ratio: f64
+    pub percent: f64
+    pub bbox: Option<Rect>
+}
+
+priv const CAP_PW_RENDERFULLCONTENT: u32 = 2u32
+priv const CAP_DIB_RGB_COLORS: u32 = 0u32
+priv const CAP_BI_RGB: u32 = 0u32
+priv const CAP_DPI_AWARENESS_V2: i64 = -4i64
+
+priv const CAP_MASK_R: u8 = 72u8
+priv const CAP_MASK_G: u8 = 72u8
+priv const CAP_MASK_B: u8 = 72u8
+
+priv const CAP_ZOOM_DEFAULT_MAX_SCALE: u32 = 6u32
+
+// ============================================================================
+// Internal helpers
+// ============================================================================
+
+priv fn cap_abs_diff_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn cap_sub_u8_wrap(a: u8, b: u8) -> u8 {
+    ((a.to_u16() + 256u16) - b.to_u16()).to_u8()
+}
+
+priv fn cap_read_window_rect(hwnd: u64) -> Rect needs { WinUser } fails { HarnessError } {
+    let wr = WinRect { left: 0, top: 0, right: 0, bottom: 0 }
+    let ok = WinUser.get_window_rect(hwnd, mut wr)
+    if ok == 0 {
+        if WinUser.is_window(hwnd) == 0 {
+            fail HarnessError.new("CAPTURE_FAILED", "window $hwnd is no longer valid")
+        }
+        fail HarnessError.new("CAPTURE_FAILED", "could not read the rectangle of window $hwnd")
+    }
+    let w = wr.right - wr.left
+    let h = wr.bottom - wr.top
+    if w <= 0 || h <= 0 {
+        fail HarnessError.new("CAPTURE_FAILED", "window $hwnd has an empty rectangle")
+    }
+    Rect { x: wr.left, y: wr.top, w, h }
+}
+
+priv enum CapPrintAttempt {
+    Ok { img: RgbImage, uniform: bool }
+    Err { note: str }
+}
+
+/// One `PrintWindow` pass using a zero-copy top-down 32-bit `CreateDIBSection`.
+/// Always releases `SelectObject`, `DeleteObject`, `DeleteDC`, and `ReleaseDC` on every path.
+priv fn cap_print_window_once(hwnd: u64, rect: Rect, flag: u32) -> CapPrintAttempt needs { std.Unsafe, WinUser, WinGdi } {
+    let w = rect.w
+    let h = rect.h
+    if w <= 0 || h <= 0 {
+        return .Err { note: "flag $flag: empty rectangle" }
+    }
+    let screen_dc = WinUser.get_dc(0u64)
+    if screen_dc == 0u64 {
+        return .Err { note: "flag $flag: GetDC(0) returned null" }
+    }
+    let mem_dc = WinGdi.create_compatible_dc(screen_dc)
+    if mem_dc == 0u64 {
+        let _ = WinUser.release_dc(0u64, screen_dc)
+        return .Err { note: "flag $flag: CreateCompatibleDC returned null" }
+    }
+    let bmi = BitmapInfo {
+        bi_size: 40u32,
+        bi_width: w,
+        bi_height: -h,
+        bi_planes: 1u16,
+        bi_bit_count: 32u16,
+        bi_compression: CAP_BI_RGB,
+        bi_size_image: 0u32,
+        bi_x_pels: 0,
+        bi_y_pels: 0,
+        bi_clr_used: 0u32,
+        bi_clr_important: 0u32,
+        rgb_quad: 0u32,
+    }
+    let bits: u64 = 0u64
+    let hbmp = WinGdi.create_dib_section(mem_dc, bmi, CAP_DIB_RGB_COLORS, mut bits, 0u64, 0u32)
+    if hbmp == 0u64 || bits == 0u64 {
+        if hbmp != 0u64 {
+            let _ = WinGdi.delete_object(hbmp)
+        }
+        let _ = WinGdi.delete_dc(mem_dc)
+        let _ = WinUser.release_dc(0u64, screen_dc)
+        return .Err { note: "flag $flag: CreateDIBSection failed" }
+    }
+    let old_obj = WinGdi.select_object(mem_dc, hbmp)
+    let ok = WinUser.print_window(hwnd, mem_dc, flag)
+
+    let result: CapPrintAttempt = if ok == 0 {
+        .Err { note: "flag $flag: PrintWindow returned 0" }
+    } else {
+        let n_pixels = w.to_u64() * h.to_u64()
+        let data: Vec<u8> = Vec.with_capacity(n_pixels * 3)
+        let ptr = std.ffi.Ptr.from_raw<u8>(bits)
+        let min_c: u8 = 255u8
+        let max_c: u8 = 0u8
+        let off: u64 = 0
+        for _i in 0..n_pixels {
+            let b = ptr.read_at(off)
+            let g = ptr.read_at(off + 1)
+            let r = ptr.read_at(off + 2)
+            off += 4
+            data.push(r)
+            data.push(g)
+            data.push(b)
+            if r < min_c { min_c = r }
+            if r > max_c { max_c = r }
+            if g < min_c { min_c = g }
+            if g > max_c { max_c = g }
+            if b < min_c { min_c = b }
+            if b > max_c { max_c = b }
+        }
+        let img = RgbImage { width: w.to_u32(), height: h.to_u32(), data }
+        .Ok { img, uniform: min_c == max_c }
+    }
+
+    if old_obj != 0u64 {
+        let _ = WinGdi.select_object(mem_dc, old_obj)
+    }
+    let _ = WinGdi.delete_object(hbmp)
+    let _ = WinGdi.delete_dc(mem_dc)
+    let _ = WinUser.release_dc(0u64, screen_dc)
+    result
+}
+
+// ============================================================================
+// Public API (CONTRACTS.md Module 5)
+// ============================================================================
+
+/// Capture a live, non-minimized window via `PrintWindow(0)` then `PrintWindow(2)`.
+pub fn capture_window(hwnd: u64) -> (RgbImage, str) needs { std.Unsafe, WinUser, WinGdi, WinKernel } fails { HarnessError } {
+    let _ = WinUser.set_process_dpi_awareness_context(CAP_DPI_AWARENESS_V2)
+    if hwnd == 0u64 || WinUser.is_window(hwnd) == 0 {
+        fail HarnessError.new("CAPTURE_FAILED", "window $hwnd is not a live window")
+    }
+    let last_problem = "no attempt was made"
+    for _attempt in 0..2u64 {
+        if WinUser.is_window(hwnd) == 0 {
+            fail HarnessError.new("CAPTURE_FAILED", "window $hwnd closed during capture")
+        }
+        if WinUser.is_iconic(hwnd) != 0 {
+            fail HarnessError.new("CAPTURE_FAILED", "window $hwnd is minimized; PrintWindow cannot supply its content")
+        }
+        let rect = cap_read_window_rect(hwnd)?
+        let notes: Vec<str> = []
+        let retry = for pass in 0..2u64 {
+            let flag: u32 = if pass == 0 { 0u32 } else { CAP_PW_RENDERFULLCONTENT }
+            let method: str = if pass == 0 { "PrintWindow" } else { "PrintWindow(2)" }
+            match cap_print_window_once(hwnd, rect, flag) {
+                .Err { note } => {
+                    notes.push(note)
+                }
+                .Ok { img, uniform } => {
+                    if uniform {
+                        notes.push("flag $flag: uniform blank bitmap")
+                    } else {
+                        let after = cap_read_window_rect(hwnd) catch {
+                            HarnessError { .. } => {
+                                fail HarnessError.new("CAPTURE_FAILED", "window $hwnd closed during capture")
+                            }
+                        }
+                        if after != rect {
+                            last_problem = "window geometry changed during capture"
+                            break true
+                        }
+                        return (img, method)
+                    }
+                }
+            }
+        } else {
+            false
+        }
+        if retry {
+            continue
+        }
+        if notes.is_empty() {
+            last_problem = "PrintWindow produced no content"
+        } else {
+            last_problem = std.text.join(notes, "; ")
+        }
+        break
+    }
+    fail HarnessError.new("CAPTURE_FAILED", "could not capture window $hwnd: $last_problem")
+}
+
+/// Return a copy of `img` with every intersecting password rect expanded by `pad` pixels
+/// (clamped to `capture_rect`) painted opaque `(72, 72, 72)`.
+pub fn mask_passwords(img: RgbImage, secret_rects: Vec<Rect>, capture_rect: Rect, pad: i32) -> RgbImage {
+    let out = RgbImage { width: img.width, height: img.height, data: img.data.clone() }
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    if w == 0 || h == 0 || capture_rect.w <= 0 || capture_rect.h <= 0 || secret_rects.is_empty() {
+        return out
+    }
+    if out.data.len() < w * h * 3 {
+        return out
+    }
+    let pad_eff: i64 = if pad < 0 { 0 } else { pad.to_i64() }
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let rx = capture_rect.x.to_i64()
+    let ry = capture_rect.y.to_i64()
+    let rw = capture_rect.w.to_i64()
+    let rh = capture_rect.h.to_i64()
+    let r_right = rx + rw
+    let r_bottom = ry + rh
+    let stride = w * 3
+
+    for p in secret_rects {
+        if p.w <= 0 || p.h <= 0 { continue }
+        let px = p.x.to_i64()
+        let py = p.y.to_i64()
+        let p_right = px + p.w.to_i64()
+        let p_bottom = py + p.h.to_i64()
+        if px >= r_right || p_right <= rx || py >= r_bottom || p_bottom <= ry {
+            continue
+        }
+        let left = if px - pad_eff > rx { px - pad_eff } else { rx }
+        let top = if py - pad_eff > ry { py - pad_eff } else { ry }
+        let right = if p_right + pad_eff < r_right { p_right + pad_eff } else { r_right }
+        let bottom = if p_bottom + pad_eff < r_bottom { p_bottom + pad_eff } else { r_bottom }
+        if right <= left || bottom <= top {
+            continue
+        }
+        let raw_x0 = ((left - rx) * wi) / rw
+        let raw_y0 = ((top - ry) * hi) / rh
+        let raw_x1 = ((right - rx) * wi + rw - 1) / rw
+        let raw_y1 = ((bottom - ry) * hi + rh - 1) / rh
+        let px0 = (if raw_x0 < 0 { 0 } else { raw_x0 }).to_u64()
+        let py0 = (if raw_y0 < 0 { 0 } else { raw_y0 }).to_u64()
+        let px1 = (if raw_x1 > wi { wi } else { raw_x1 }).to_u64()
+        let py1 = (if raw_y1 > hi { hi } else { raw_y1 }).to_u64()
+        if px1 <= px0 || py1 <= py0 {
+            continue
+        }
+        for y in py0..py1 {
+            let row_off = y * stride
+            for x in px0..px1 {
+                let idx = row_off + x * 3
+                out.data[idx] = CAP_MASK_R
+                out.data[idx + 1] = CAP_MASK_G
+                out.data[idx + 2] = CAP_MASK_B
+            }
+        }
+    }
+    out
+}
+
+/// Tight-loop single-pass pixel comparison returning changed count, ratio, percent, and tight bbox.
+pub fn pixel_diff(before: RgbImage, after: RgbImage, threshold: u8) -> PixelDiffResult {
+    if before.width != after.width || before.height != after.height {
+        return PixelDiffResult {
+            resize_changed: true,
+            changed_pixels: 0,
+            total_pixels: 0,
+            ratio: 0.0,
+            percent: 0.0,
+            bbox: .None,
+        }
+    }
+    let w = before.width.to_u64()
+    let h = before.height.to_u64()
+    let total = w * h
+    let needed = total * 3
+    if total == 0 || before.data.len() < needed || after.data.len() < needed {
+        return PixelDiffResult {
+            resize_changed: false,
+            changed_pixels: 0,
+            total_pixels: total,
+            ratio: 0.0,
+            percent: 0.0,
+            bbox: .None,
+        }
+    }
+    let changed: u64 = 0
+    let min_x: u64 = w
+    let max_x: u64 = 0
+    let min_y: u64 = h
+    let max_y: u64 = 0
+    let idx: u64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            let dr = cap_abs_diff_u8(before.data[idx], after.data[idx])
+            let dg = cap_abs_diff_u8(before.data[idx + 1], after.data[idx + 1])
+            let db = cap_abs_diff_u8(before.data[idx + 2], after.data[idx + 2])
+            idx += 3
+            if dr > threshold || dg > threshold || db > threshold {
+                changed += 1
+                if x < min_x { min_x = x }
+                if x > max_x { max_x = x }
+                if min_y == h { min_y = y }
+                max_y = y
+            }
+        }
+    }
+    let ratio = changed.to_f64() / total.to_f64()
+    let percent = ratio * 100.0
+    let bbox: Option<Rect> = if changed > 0 {
+        .Some(Rect {
+            x: min_x.to_i32(),
+            y: min_y.to_i32(),
+            w: (max_x - min_x + 1).to_i32(),
+            h: (max_y - min_y + 1).to_i32(),
+        })
+    } else {
+        .None
+    }
+    PixelDiffResult {
+        resize_changed: false,
+        changed_pixels: changed,
+        total_pixels: total,
+        ratio,
+        percent,
+        bbox,
+    }
+}
+
+/// Allocation-free local patch comparison around `(nx, ny)` with early exit once `> max_changed`.
+pub fn patch_changed(
+    before: RgbImage,
+    after: RgbImage,
+    nx: i32,
+    ny: i32,
+    radius: i32,
+    threshold: u8,
+    max_changed: u64,
+) -> bool {
+    if before.width != after.width || before.height != after.height {
+        return true
+    }
+    let w = before.width.to_u64()
+    let h = before.height.to_u64()
+    if w == 0 || h == 0 || nx < 0 || ny < 0 || nx.to_u64() >= w || ny.to_u64() >= h {
+        return true
+    }
+    let needed = w * h * 3
+    if before.data.len() < needed || after.data.len() < needed {
+        return true
+    }
+    let r: i64 = if radius < 0 { 0 } else { radius.to_i64() }
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let raw_x0 = nx.to_i64() - r
+    let raw_y0 = ny.to_i64() - r
+    let raw_x1 = nx.to_i64() + r + 1
+    let raw_y1 = ny.to_i64() + r + 1
+    let x0 = (if raw_x0 < 0 { 0 } else { raw_x0 }).to_u64()
+    let y0 = (if raw_y0 < 0 { 0 } else { raw_y0 }).to_u64()
+    let x1 = (if raw_x1 > wi { wi } else { raw_x1 }).to_u64()
+    let y1 = (if raw_y1 > hi { hi } else { raw_y1 }).to_u64()
+
+    let changed: u64 = 0
+    let stride = w * 3
+    for y in y0..y1 {
+        let row_off = y * stride
+        for x in x0..x1 {
+            let idx = row_off + x * 3
+            let dr = cap_abs_diff_u8(before.data[idx], after.data[idx])
+            let dg = cap_abs_diff_u8(before.data[idx + 1], after.data[idx + 1])
+            let db = cap_abs_diff_u8(before.data[idx + 2], after.data[idx + 2])
+            if dr > threshold || dg > threshold || db > threshold {
+                changed += 1
+                if changed > max_changed {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Separable two-pass exact area-averaging downscale preserving aspect ratio.
+/// Never enlarges: returns a clone and `1.0` when `max(w, h) <= max_edge`.
+pub fn downscale(img: RgbImage, max_edge: u32) -> (RgbImage, f64) {
+    let edge = if max_edge == 0 { 1u32 } else { max_edge }
+    let w = img.width
+    let h = img.height
+    let longest = if w >= h { w } else { h }
+    let needed = w.to_u64() * h.to_u64() * 3
+    if w == 0 || h == 0 || longest <= edge || img.data.len() < needed {
+        return (RgbImage { width: w, height: h, data: img.data.clone() }, 1.0)
+    }
+    let factor = edge.to_f64() / longest.to_f64()
+    let new_w: u32 = if w >= h {
+        edge
+    } else {
+        let nw = (w.to_f64() * factor + 0.5).to_u32()
+        if nw < 1 { 1u32 } else { nw }
+    }
+    let new_h: u32 = if w >= h {
+        let nh = (h.to_f64() * factor + 0.5).to_u32()
+        if nh < 1 { 1u32 } else { nh }
+    } else {
+        edge
+    }
+
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let nwu = new_w.to_u64()
+    let nhu = new_h.to_u64()
+    let wf = wu.to_f64()
+    let hf = hu.to_f64()
+    let nwf = nwu.to_f64()
+    let nhf = nhu.to_f64()
+
+    // Precompute horizontal spans [fx0, fx1) for each output column.
+    let x_fx0: Vec<f64> = Vec.with_capacity(nwu)
+    let x_fx1: Vec<f64> = Vec.with_capacity(nwu)
+    for dx in 0..nwu {
+        let a = (dx.to_f64() * wf) / nwf
+        let raw_b = ((dx + 1).to_f64() * wf) / nwf
+        let b = if raw_b > wf { wf } else { raw_b }
+        x_fx0.push(a)
+        x_fx1.push(b)
+    }
+
+    // Pass 1: horizontal area filter (w x h -> new_w x h).
+    let tmp: Vec<u8> = Vec.with_capacity(nwu * hu * 3)
+    let src_stride = wu * 3
+    for y in 0..hu {
+        let row_off = y * src_stride
+        for dx in 0..nwu {
+            let fx0 = x_fx0[dx]
+            let fx1 = x_fx1[dx]
+            let ix = fx0.to_u64()
+            let sr: f64 = 0.0
+            let sg: f64 = 0.0
+            let sb: f64 = 0.0
+            let wsum: f64 = 0.0
+            while ix < wu && ix.to_f64() < fx1 {
+                let ixf = ix.to_f64()
+                let lo = if ixf > fx0 { ixf } else { fx0 }
+                let hi = if ixf + 1.0 < fx1 { ixf + 1.0 } else { fx1 }
+                let ov = hi - lo
+                if ov > 0.0 {
+                    let idx = row_off + ix * 3
+                    sr += img.data[idx].to_f64() * ov
+                    sg += img.data[idx + 1].to_f64() * ov
+                    sb += img.data[idx + 2].to_f64() * ov
+                    wsum += ov
+                }
+                ix += 1
+            }
+            if wsum > 0.0 {
+                let inv = 1.0 / wsum
+                tmp.push((sr * inv + 0.5).to_u8())
+                tmp.push((sg * inv + 0.5).to_u8())
+                tmp.push((sb * inv + 0.5).to_u8())
+            } else {
+                tmp.push(0u8)
+                tmp.push(0u8)
+                tmp.push(0u8)
+            }
+        }
+    }
+
+    // Pass 2: vertical area filter (new_w x h -> new_w x new_h) with sequential row accumulation.
+    let out_data: Vec<u8> = Vec.with_capacity(nwu * nhu * 3)
+    let row_bytes = nwu * 3
+    let acc: Vec<f64> = Vec.filled(row_bytes, 0.0)
+    for dy in 0..nhu {
+        let fy0 = (dy.to_f64() * hf) / nhf
+        let raw_fy1 = ((dy + 1).to_f64() * hf) / nhf
+        let fy1 = if raw_fy1 > hf { hf } else { raw_fy1 }
+        for k in 0..row_bytes {
+            acc[k] = 0.0
+        }
+        let iy = fy0.to_u64()
+        let wsum: f64 = 0.0
+        while iy < hu && iy.to_f64() < fy1 {
+            let iyf = iy.to_f64()
+            let lo = if iyf > fy0 { iyf } else { fy0 }
+            let hi = if iyf + 1.0 < fy1 { iyf + 1.0 } else { fy1 }
+            let ov = hi - lo
+            if ov > 0.0 {
+                let src_row = iy * row_bytes
+                for k in 0..row_bytes {
+                    acc[k] += tmp[src_row + k].to_f64() * ov
+                }
+                wsum += ov
+            }
+            iy += 1
+        }
+        if wsum > 0.0 {
+            let inv = 1.0 / wsum
+            for k in 0..row_bytes {
+                out_data.push((acc[k] * inv + 0.5).to_u8())
+            }
+        } else {
+            for _k in 0..row_bytes {
+                out_data.push(0u8)
+            }
+        }
+    }
+
+    (RgbImage { width: new_w, height: new_h, data: out_data }, factor)
+}
+
+/// Crop a native region `box_rect` inside `img` and upscale by an integer factor (nearest-neighbor)
+/// without exceeding `max_edge`.
+pub fn fit_zoom(img: RgbImage, box_rect: Rect, scale: Option<u32>, max_edge: u32) -> (RgbImage, u32) fails { HarnessError } {
+    if max_edge == 0 {
+        fail HarnessError.new("BAD_ARGS", "max_edge must be a positive integer")
+    }
+    if box_rect.w <= 0 || box_rect.h <= 0 {
+        fail HarnessError.new("BAD_ARGS", "box width and height must be positive")
+    }
+    let bx = box_rect.x.to_i64()
+    let by = box_rect.y.to_i64()
+    let bw_i = box_rect.w.to_i64()
+    let bh_i = box_rect.h.to_i64()
+    if bx < 0 || by < 0 || bx + bw_i > img.width.to_i64() || by + bh_i > img.height.to_i64() {
+        fail HarnessError.new(
+            "BAD_ARGS",
+            "box (${box_rect.x}, ${box_rect.y}, ${box_rect.w}, ${box_rect.h}) lies outside the ${img.width}x${img.height} image",
+        )
+    }
+    let needed = img.width.to_u64() * img.height.to_u64() * 3
+    if img.data.len() < needed {
+        fail HarnessError.new("BAD_ARGS", "source image buffer is truncated")
+    }
+    if scale is .Some(s) {
+        if s == 0 {
+            fail HarnessError.new("BAD_ARGS", "scale must be a positive integer")
+        }
+    }
+
+    let bw = box_rect.w.to_u32()
+    let bh = box_rect.h.to_u32()
+    let longest = if bw >= bh { bw } else { bh }
+    let src_stride = img.width.to_u64() * 3
+    let bx_u = bx.to_u64()
+    let by_u = by.to_u64()
+    let bw_u = bw.to_u64()
+    let bh_u = bh.to_u64()
+
+    // If the crop itself already exceeds max_edge, downscale it to fit max_edge.
+    if longest > max_edge {
+        let crop_data: Vec<u8> = Vec.with_capacity(bw_u * bh_u * 3)
+        for y in 0..bh_u {
+            let row_off = (by_u + y) * src_stride + bx_u * 3
+            for k in 0..bw_u * 3 {
+                crop_data.push(img.data[row_off + k])
+            }
+        }
+        let crop = RgbImage { width: bw, height: bh, data: crop_data }
+        let (resized, _factor) = downscale(crop, max_edge)
+        return (resized, 1u32)
+    }
+
+    let max_fit = max_edge / longest
+    let chosen: u32 = match scale {
+        .None => if max_fit < CAP_ZOOM_DEFAULT_MAX_SCALE { max_fit } else { CAP_ZOOM_DEFAULT_MAX_SCALE }
+        .Some(s) => if s < max_fit { s } else { max_fit }
+    }
+    let sc = if chosen < 1 { 1u32 } else { chosen }
+    let sc_u = sc.to_u64()
+    let out_w = bw * sc
+    let out_h = bh * sc
+    let out_data: Vec<u8> = Vec.with_capacity(out_w.to_u64() * out_h.to_u64() * 3)
+
+    if sc == 1u32 {
+        for y in 0..bh_u {
+            let row_off = (by_u + y) * src_stride + bx_u * 3
+            for k in 0..bw_u * 3 {
+                out_data.push(img.data[row_off + k])
+            }
+        }
+        return (RgbImage { width: out_w, height: out_h, data: out_data }, 1u32)
+    }
+
+    // Build one horizontally-replicated scanline per source row, then repeat vertically `sc` times.
+    let scaled_row: Vec<u8> = Vec.with_capacity(out_w.to_u64() * 3)
+    for y in 0..bh_u {
+        scaled_row.clear()
+        let row_off = (by_u + y) * src_stride + bx_u * 3
+        for x in 0..bw_u {
+            let idx = row_off + x * 3
+            let r = img.data[idx]
+            let g = img.data[idx + 1]
+            let b = img.data[idx + 2]
+            for _rx in 0..sc_u {
+                scaled_row.push(r)
+                scaled_row.push(g)
+                scaled_row.push(b)
+            }
+        }
+        let row_len = scaled_row.len()
+        for _ry in 0..sc_u {
+            for k in 0..row_len {
+                out_data.push(scaled_row[k])
+            }
+        }
+    }
+    (RgbImage { width: out_w, height: out_h, data: out_data }, sc)
+}
+
+// ============================================================================
+// Set-of-Mark visual overlay renderer with embedded 5x7 bitmap digit font
+// ============================================================================
+
+/// 5x7 bitmap font for ASCII digits '0'..'9'.
+/// Each row stores 5 pixels in bits 4..0 (MSB = leftmost column).
+priv fn cap_glyph_5x7_row(digit: u8, row: u64) -> u8 {
+    match digit {
+        0u8 => match row {
+            0 => 14u8
+            1 => 17u8
+            2 => 19u8
+            3 => 21u8
+            4 => 25u8
+            5 => 17u8
+            _ => 14u8
+        }
+        1u8 => match row {
+            0 => 4u8
+            1 => 12u8
+            2 => 4u8
+            3 => 4u8
+            4 => 4u8
+            5 => 4u8
+            _ => 14u8
+        }
+        2u8 => match row {
+            0 => 14u8
+            1 => 17u8
+            2 => 1u8
+            3 => 6u8
+            4 => 8u8
+            5 => 16u8
+            _ => 31u8
+        }
+        3u8 => match row {
+            0 => 14u8
+            1 => 17u8
+            2 => 1u8
+            3 => 6u8
+            4 => 1u8
+            5 => 17u8
+            _ => 14u8
+        }
+        4u8 => match row {
+            0 => 2u8
+            1 => 6u8
+            2 => 10u8
+            3 => 18u8
+            4 => 31u8
+            5 => 2u8
+            _ => 2u8
+        }
+        5u8 => match row {
+            0 => 31u8
+            1 => 16u8
+            2 => 30u8
+            3 => 1u8
+            4 => 1u8
+            5 => 17u8
+            _ => 14u8
+        }
+        6u8 => match row {
+            0 => 14u8
+            1 => 16u8
+            2 => 30u8
+            3 => 17u8
+            4 => 17u8
+            5 => 17u8
+            _ => 14u8
+        }
+        7u8 => match row {
+            0 => 31u8
+            1 => 1u8
+            2 => 2u8
+            3 => 4u8
+            4 => 8u8
+            5 => 8u8
+            _ => 8u8
+        }
+        8u8 => match row {
+            0 => 14u8
+            1 => 17u8
+            2 => 17u8
+            3 => 14u8
+            4 => 17u8
+            5 => 17u8
+            _ => 14u8
+        }
+        _ => match row {
+            0 => 14u8
+            1 => 17u8
+            2 => 17u8
+            3 => 15u8
+            4 => 1u8
+            5 => 2u8
+            _ => 12u8
+        }
+    }
+}
+
+priv fn cap_som_palette(idx: u64) -> (u8, u8, u8) {
+    match idx % 8 {
+        0 => (255u8, 59u8, 48u8)    // red
+        1 => (0u8, 122u8, 255u8)    // blue
+        2 => (52u8, 199u8, 89u8)    // green
+        3 => (255u8, 149u8, 0u8)    // orange
+        4 => (175u8, 82u8, 222u8)   // purple
+        5 => (0u8, 199u8, 190u8)    // cyan
+        6 => (255u8, 45u8, 85u8)    // magenta
+        _ => (255u8, 204u8, 0u8)    // yellow
+    }
+}
+
+priv fn cap_set_pixel_clipped(mut data: Vec<u8>, w: u64, h: u64, x: i64, y: i64, r: u8, g: u8, b: u8) {
+    if x < 0 || y < 0 { return }
+    let xu = x.to_u64()
+    let yu = y.to_u64()
+    if xu >= w || yu >= h { return }
+    let idx = (yu * w + xu) * 3
+    data[idx] = r
+    data[idx + 1] = g
+    data[idx + 2] = b
+}
+
+priv fn cap_fill_rect_clipped(
+    mut data: Vec<u8>,
+    w: u64,
+    h: u64,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    r: u8,
+    g: u8,
+    b: u8,
+) {
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let cx0 = if x0 < 0 { 0 } else { x0 }
+    let cy0 = if y0 < 0 { 0 } else { y0 }
+    let cx1 = if x1 > wi { wi } else { x1 }
+    let cy1 = if y1 > hi { hi } else { y1 }
+    if cx1 <= cx0 || cy1 <= cy0 { return }
+    let stride = w * 3
+    for y in cy0.to_u64()..cy1.to_u64() {
+        let row_off = y * stride
+        for x in cx0.to_u64()..cx1.to_u64() {
+            let idx = row_off + x * 3
+            data[idx] = r
+            data[idx + 1] = g
+            data[idx + 2] = b
+        }
+    }
+}
+
+priv fn cap_u32_digits(n: u32) -> Vec<u8> {
+    if n == 0u32 {
+        return [0u8]
+    }
+    let rev: Vec<u8> = []
+    let v = n
+    while v > 0u32 {
+        rev.push((v % 10u32).to_u8())
+        v /= 10u32
+    }
+    let out: Vec<u8> = Vec.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push(rev[i])
+    }
+    out
+}
+
+/// Clone `img`, draw 2px high-contrast colored borders around each `SomMark.box_rect`,
+/// and draw a crisp dark badge with white 5x7 pixel-font digits at each box's top-left.
+pub fn render_som(img: RgbImage, marks: Vec<SomMark>) -> RgbImage {
+    let data = img.data.clone()
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    if w == 0 || h == 0 || marks.is_empty() || data.len() < w * h * 3 {
+        return RgbImage { width: img.width, height: img.height, data }
+    }
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+
+    for idx_m in 0..marks.len() {
+        let m = marks[idx_m]
+        if m.box_rect.w <= 0 || m.box_rect.h <= 0 { continue }
+        let x0 = m.box_rect.x.to_i64()
+        let y0 = m.box_rect.y.to_i64()
+        let x1 = x0 + m.box_rect.w.to_i64()
+        let y1 = y0 + m.box_rect.h.to_i64()
+        if x1 <= 0 || y1 <= 0 || x0 >= wi || y0 >= hi { continue }
+
+        let (cr, cg, cb) = cap_som_palette(idx_m)
+
+        // 2px border around box_rect (clamped cleanly to image bounds).
+        let top_end = if y0 + 2 < y1 { y0 + 2 } else { y1 }
+        let bot_start = if y1 - 2 > y0 { y1 - 2 } else { y0 }
+        let left_end = if x0 + 2 < x1 { x0 + 2 } else { x1 }
+        let right_start = if x1 - 2 > x0 { x1 - 2 } else { x0 }
+        cap_fill_rect_clipped(mut data, w, h, x0, y0, x1, top_end, cr, cg, cb)
+        cap_fill_rect_clipped(mut data, w, h, x0, bot_start, x1, y1, cr, cg, cb)
+        cap_fill_rect_clipped(mut data, w, h, x0, y0, left_end, y1, cr, cg, cb)
+        cap_fill_rect_clipped(mut data, w, h, right_start, y0, x1, y1, cr, cg, cb)
+
+        // Badge with 5x7 white digits on solid dark background + 1px colored accent frame.
+        let digits = cap_u32_digits(m.mark)
+        let n_dig = digits.len().to_i64()
+        let pad_x: i64 = 3
+        let pad_y: i64 = 2
+        let text_w = n_dig * 5 + (n_dig - 1)
+        let badge_w = text_w + pad_x * 2
+        let badge_h: i64 = 7 + pad_y * 2
+
+        let bx = if x0 < 0 { 0 } else { x0 }
+        let by = if y0 < 0 { 0 } else { y0 }
+        if bx + badge_w > wi {
+            bx = if wi > badge_w { wi - badge_w } else { 0 }
+        }
+        if by + badge_h > hi {
+            by = if hi > badge_h { hi - badge_h } else { 0 }
+        }
+
+        // Colored 1px badge outline, then solid dark interior.
+        cap_fill_rect_clipped(mut data, w, h, bx, by, bx + badge_w, by + badge_h, cr, cg, cb)
+        cap_fill_rect_clipped(
+            mut data,
+            w,
+            h,
+            bx + 1,
+            by + 1,
+            bx + badge_w - 1,
+            by + badge_h - 1,
+            20u8,
+            20u8,
+            24u8,
+        )
+
+        // Render 5x7 crisp white digits inside the badge.
+        for d_idx in 0..digits.len() {
+            let dig = digits[d_idx]
+            let gx = bx + pad_x + (d_idx.to_i64() * 6)
+            let gy = by + pad_y
+            for row in 0..7u64 {
+                let bits = cap_glyph_5x7_row(dig, row)
+                for col in 0..5u64 {
+                    let shift: u8 = (4 - col).to_u8()
+                    if ((bits >> shift) & 1u8) != 0u8 {
+                        cap_set_pixel_clipped(mut data, w, h, gx + col.to_i64(), gy + row.to_i64(), 255u8, 255u8, 255u8)
+                    }
+                }
+            }
+        }
+    }
+
+    RgbImage { width: img.width, height: img.height, data }
+}
+
+// ============================================================================
+// Native PNG encoder (8-bit RGB, Sub filter, zlib deflate level 1, IEEE CRC32)
+// ============================================================================
+
+priv fn cap_write_png_chunk(mut out: std.bytes.Bytes, tag: [u8; 4], payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let crc_start = out.len()
+    out.push_bytes(tag)
+    out.push_bytes(payload)
+    let crc = std.hash.crc32(out.view_of()[crc_start..out.len()])
+    out.push_u32_be(crc)
+}
+
+/// Encode an `RgbImage` as a spec-compliant 8-bit RGB PNG using Sub scanline filtering
+/// and fast zlib deflate (level 1).
+pub fn encode_png(img: RgbImage) -> Vec<u8> {
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let row_bytes = w * 3
+    let needed = row_bytes * h
+
+    // Build filtered scanlines: 1 filter byte (1 = Sub) + row_bytes per scanline.
+    let raw_cap = if h > 0 { h * (row_bytes + 1) } else { 0 }
+    let raw = std.bytes.Bytes.with_capacity(raw_cap)
+    if w > 0 && h > 0 && img.data.len() >= needed {
+        for y in 0..h {
+            raw.push_byte(1u8) // PNG filter type 1: Sub (bpp = 3)
+            let row_off = y * row_bytes
+            // First pixel (x = 0): left neighbor is implicitly 0.
+            let prev_r = img.data[row_off]
+            let prev_g = img.data[row_off + 1]
+            let prev_b = img.data[row_off + 2]
+            raw.push_byte(prev_r)
+            raw.push_byte(prev_g)
+            raw.push_byte(prev_b)
+            for x in 1..w {
+                let idx = row_off + x * 3
+                let r = img.data[idx]
+                let g = img.data[idx + 1]
+                let b = img.data[idx + 2]
+                raw.push_byte(cap_sub_u8_wrap(r, prev_r))
+                raw.push_byte(cap_sub_u8_wrap(g, prev_g))
+                raw.push_byte(cap_sub_u8_wrap(b, prev_b))
+                prev_r = r
+                prev_g = g
+                prev_b = b
+            }
+        }
+    }
+
+    let compressed = std.compress.deflate.deflate_zlib_level(raw, 1u8)
+
+    // 8-byte PNG signature + IHDR (25B) + IDAT (12B + compressed) + IEND (12B).
+    let out = std.bytes.Bytes.with_capacity(64 + compressed.len())
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    out.push_bytes(sig)
+
+    // IHDR (13 bytes)
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    ihdr.push_u32_be(img.width)
+    ihdr.push_u32_be(img.height)
+    ihdr.push_byte(8u8) // bit depth: 8
+    ihdr.push_byte(2u8) // color type: 2 (Truecolour RGB)
+    ihdr.push_byte(0u8) // compression: 0 (deflate)
+    ihdr.push_byte(0u8) // filter: 0 (adaptive)
+    ihdr.push_byte(0u8) // interlace: 0 (none)
+    cap_write_png_chunk(mut out, b"IHDR", ihdr)
+
+    // IDAT
+    cap_write_png_chunk(mut out, b"IDAT", compressed)
+
+    // IEND
+    let empty: [u8; 0] = []
+    cap_write_png_chunk(mut out, b"IEND", empty)
+
+    std.bytes.Bytes.into_vec(move out)
+}

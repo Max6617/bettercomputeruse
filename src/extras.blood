@@ -1,0 +1,545 @@
+/// Pure Blood convenience agent tools: clipboard, app launch, and bounded shell execution.
+namespace bcu
+
+priv const EXTRAS_CF_UNICODETEXT: u32 = 13u32
+priv const EXTRAS_GMEM_MOVEABLE: u32 = 0x0002u32
+priv const EXTRAS_GW_HWNDNEXT: u32 = 2u32
+priv const EXTRAS_DWMWA_CLOAKED: u32 = 14u32
+
+priv const EXTRAS_CLIPBOARD_MAX_CHARS: u64 = 65536
+priv const EXTRAS_CLIPBOARD_OPEN_RETRIES: u64 = 5
+priv const EXTRAS_CLIPBOARD_RETRY_SLEEP_MS: u32 = 10u32
+
+priv const EXTRAS_LAUNCH_MAX_WAIT_MS: u64 = 15000
+priv const EXTRAS_LAUNCH_IDLE_CAP_MS: u64 = 1000
+priv const EXTRAS_LAUNCH_POLL_STEP_MS: u64 = 50
+priv const EXTRAS_LAUNCH_WINDOW_WALK_CAP: u64 = 4096
+
+priv const EXTRAS_SHELL_MIN_TIMEOUT_MS: u64 = 100
+priv const EXTRAS_SHELL_MAX_TIMEOUT_MS: u64 = 60000
+priv const EXTRAS_SHELL_MAX_OUTPUT_BYTES: u64 = 32768
+
+@derive(Copy, Eq, Show)
+pub struct LaunchResult {
+    pub pid: u32
+    pub hwnd: Option<u64>
+    pub elapsed_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct ShellResult {
+    pub exit_code: i32
+    pub stdout: str
+    pub stderr: str
+    pub timed_out: bool
+    pub elapsed_ms: u64
+    pub truncated: bool
+}
+
+priv fn extras_elapsed_ms_since(start_ns: u64) -> u64 {
+    let now = std.perf.now_ns()
+    if now > start_ns {
+        (now - start_ns) / 1_000_000u64
+    } else {
+        0u64
+    }
+}
+
+priv fn extras_count_chars(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() {
+        n += 1
+    }
+    n
+}
+
+priv fn extras_truncate_chars(s: str, max_chars: u64) -> str {
+    let seen: u64 = 0
+    let cut: u64 = 0
+    let n = s.len()
+    while cut < n && seen < max_chars {
+        let dec = std.text.decode_char(s, cut)
+        let step = if dec.len > 0 { dec.len } else { 1 }
+        cut += step
+        seen += 1
+    }
+    if cut >= n {
+        return s.clone()
+    }
+    let prefix: view str = s[0..cut]
+    let out = std.bytes.Bytes.with_capacity(cut)
+    out.push_str(prefix)
+    out.to_str() ?? ""
+}
+
+priv fn extras_cap_utf8_bytes(s: str, max_bytes: u64) -> (str, bool) {
+    if s.len() <= max_bytes {
+        return (s.clone(), false)
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let prefix: view str = s[0..cut]
+    let out = std.bytes.Bytes.with_capacity(cut)
+    out.push_str(prefix)
+    (out.to_str() ?? "", true)
+}
+
+priv fn extras_contains_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Quote a single Windows command-line argument following MSVC CommandLineToArgvW rules.
+priv fn extras_quote_win_arg(arg: str) -> str {
+    let n = arg.len()
+    let needs_quotes = n == 0
+    if !needs_quotes {
+        for i in 0..n {
+            let b = arg.byte(i)
+            if b == ' ' || b == '\t' || b == '"' {
+                needs_quotes = true
+                break
+            }
+        }
+    }
+    if !needs_quotes {
+        return arg.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 4)
+    out.push_byte('"')
+    let backslashes: u64 = 0
+    for i in 0..n {
+        let b = arg.byte(i)
+        if b == '\\' {
+            backslashes += 1
+        } else if b == '"' {
+            for _j in 0..(backslashes * 2 + 1) {
+                out.push_byte('\\')
+            }
+            out.push_byte('"')
+            backslashes = 0
+        } else {
+            for _j in 0..backslashes {
+                out.push_byte('\\')
+            }
+            out.push_byte(b)
+            backslashes = 0
+        }
+    }
+    for _j in 0..(backslashes * 2) {
+        out.push_byte('\\')
+    }
+    out.push_byte('"')
+    out.to_str() ?? ""
+}
+
+priv fn extras_build_win_command_line(command: str, args: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(command.len() + 16)
+    out.push_str(extras_quote_win_arg(command))
+    for i in 0..args.len() {
+        out.push_byte(' ')
+        out.push_str(extras_quote_win_arg(args[i]))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn extras_open_clipboard_retry() -> bool needs { WinUser, WinKernel } {
+    for i in 0..EXTRAS_CLIPBOARD_OPEN_RETRIES {
+        if WinUser.open_clipboard(0u64) != 0i32 {
+            return true
+        }
+        if i + 1 < EXTRAS_CLIPBOARD_OPEN_RETRIES {
+            WinKernel.sleep_ms(EXTRAS_CLIPBOARD_RETRY_SLEEP_MS)
+        }
+    }
+    false
+}
+
+priv fn extras_close_clipboard_quiet() needs { WinUser } {
+    let _ = WinUser.close_clipboard()
+}
+
+/// Read Unicode text from the Windows clipboard, truncated cleanly to `max_chars` (default/cap 65536).
+pub fn clipboard_get(max_chars: u64) -> str needs { std.Unsafe, WinUser, WinKernel } fails { HarnessError } {
+    let limit: u64 = if max_chars == 0 || max_chars > EXTRAS_CLIPBOARD_MAX_CHARS {
+        EXTRAS_CLIPBOARD_MAX_CHARS
+    } else {
+        max_chars
+    }
+    if WinUser.is_clipboard_format_available(EXTRAS_CF_UNICODETEXT) == 0i32 {
+        return ""
+    }
+    if !extras_open_clipboard_retry() {
+        fail HarnessError.with_hint(
+            "CLIPBOARD_BUSY",
+            "Failed to open Windows clipboard after retries",
+            "Another process is holding the clipboard; retry shortly.",
+        )
+    }
+    defer extras_close_clipboard_quiet()
+
+    let hdata = WinUser.get_clipboard_data(EXTRAS_CF_UNICODETEXT)
+    if hdata == 0u64 {
+        return ""
+    }
+    let byte_size = WinKernel.global_size(hdata)
+    if byte_size < 2u64 {
+        return ""
+    }
+    let ptr_raw = WinKernel.global_lock(hdata)
+    if ptr_raw == 0u64 {
+        fail HarnessError.new("CLIPBOARD_ERROR", "GlobalLock failed on clipboard handle")
+    }
+
+    let max_from_size = byte_size / 2u64
+    let max_from_limit = limit * 2u64 + 2u64
+    let max_units = if max_from_size < max_from_limit { max_from_size } else { max_from_limit }
+    let units: Vec<u16> = Vec.with_capacity(max_units)
+    let p = std.ffi.Ptr.from_raw<u16>(ptr_raw)
+    for i in 0..max_units {
+        let u = p.read_at(i)
+        if u == 0u16 { break }
+        units.push(u)
+    }
+    let _ = WinKernel.global_unlock(hdata)
+
+    let text = utf16_to_utf8(units)
+    extras_truncate_chars(text, limit)
+}
+
+/// Write Unicode text (<= 65536 characters) to the Windows clipboard.
+pub fn clipboard_set(text: str) needs { std.Unsafe, WinUser, WinKernel } fails { HarnessError } {
+    let chars = extras_count_chars(text)
+    if chars > EXTRAS_CLIPBOARD_MAX_CHARS {
+        fail HarnessError.new(
+            "BAD_ARGS",
+            "Clipboard text length $chars exceeds maximum $EXTRAS_CLIPBOARD_MAX_CHARS characters",
+        )
+    }
+    let units = utf8_to_utf16_z(text)
+    let bytes = units.len() * 2u64
+    let hmem = WinKernel.global_alloc(EXTRAS_GMEM_MOVEABLE, bytes)
+    if hmem == 0u64 {
+        fail HarnessError.new("CLIPBOARD_ERROR", "GlobalAlloc failed for clipboard buffer")
+    }
+    let ptr_raw = WinKernel.global_lock(hmem)
+    if ptr_raw == 0u64 {
+        let _ = WinKernel.global_free(hmem)
+        fail HarnessError.new("CLIPBOARD_ERROR", "GlobalLock failed for clipboard buffer")
+    }
+    let mp = std.ffi.MutPtr.from_raw<u16>(ptr_raw)
+    for i in 0..units.len() {
+        mp.write_at(i, units[i])
+    }
+    let _ = WinKernel.global_unlock(hmem)
+
+    if !extras_open_clipboard_retry() {
+        let _ = WinKernel.global_free(hmem)
+        fail HarnessError.with_hint(
+            "CLIPBOARD_BUSY",
+            "Failed to open Windows clipboard after retries",
+            "Another process is holding the clipboard; retry shortly.",
+        )
+    }
+    if WinUser.empty_clipboard() == 0i32 {
+        let _ = WinUser.close_clipboard()
+        let _ = WinKernel.global_free(hmem)
+        fail HarnessError.new("CLIPBOARD_ERROR", "EmptyClipboard failed")
+    }
+    let set_ok = WinUser.set_clipboard_data(EXTRAS_CF_UNICODETEXT, hmem)
+    let _ = WinUser.close_clipboard()
+    if set_ok == 0u64 {
+        let _ = WinKernel.global_free(hmem)
+        fail HarnessError.new("CLIPBOARD_ERROR", "SetClipboardData failed")
+    }
+}
+
+/// Empty the Windows clipboard.
+pub fn clipboard_clear() needs { WinUser, WinKernel } fails { HarnessError } {
+    if !extras_open_clipboard_retry() {
+        fail HarnessError.with_hint(
+            "CLIPBOARD_BUSY",
+            "Failed to open Windows clipboard after retries",
+            "Another process is holding the clipboard; retry shortly.",
+        )
+    }
+    defer extras_close_clipboard_quiet()
+    if WinUser.empty_clipboard() == 0i32 {
+        fail HarnessError.new("CLIPBOARD_ERROR", "EmptyClipboard failed")
+    }
+}
+
+priv fn extras_is_visible_titled_window(hwnd: u64) -> bool needs { WinUser, WinDwm } {
+    if WinUser.is_window_visible(hwnd) == 0i32 {
+        return false
+    }
+    let cloaked: u32 = 0u32
+    let hr = WinDwm.dwm_get_window_attribute(hwnd, EXTRAS_DWMWA_CLOAKED, mut cloaked, 4u32)
+    if hr == 0i32 && cloaked != 0u32 {
+        return false
+    }
+    let tlen = WinUser.get_window_text_length_w(hwnd)
+    if tlen <= 0i32 {
+        return false
+    }
+    let cap = (tlen + 1i32).to_u64()
+    let title_buf: Vec<u16> = Vec.filled(cap, 0u16)
+    let got = WinUser.get_window_text_w(
+        hwnd,
+        mut title_buf.items.slice_mut(0, cap),
+        tlen + 1i32,
+    )
+    if got <= 0i32 {
+        return false
+    }
+    let title = utf16_to_utf8(title_buf).trim()
+    if title.is_empty() {
+        return false
+    }
+    let rect = WinRect { left: 0, top: 0, right: 0, bottom: 0 }
+    let got_rect = WinUser.get_window_rect(hwnd, mut rect) != 0i32
+    let has_area = got_rect && rect.right > rect.left && rect.bottom > rect.top
+    has_area || WinUser.is_iconic(hwnd) != 0i32
+}
+
+priv fn extras_snapshot_visible_hwnds() -> Set<u64> needs { WinUser, WinDwm } {
+    let seen: Set<u64> = Set.new()
+    let hwnd = WinUser.get_top_window(0u64)
+    let steps: u64 = 0
+    while hwnd != 0u64 && steps < EXTRAS_LAUNCH_WINDOW_WALK_CAP {
+        steps += 1
+        if extras_is_visible_titled_window(hwnd) {
+            let _ = seen.insert(hwnd)
+        }
+        hwnd = WinUser.get_window(hwnd, EXTRAS_GW_HWNDNEXT)
+    }
+    seen
+}
+
+priv fn extras_find_launched_window(
+    target_pid: u32,
+    before_hwnds: Set<u64>,
+    min_start_ft: u64,
+) -> Option<u64> needs { WinUser, WinKernel, WinDwm } {
+    let fallback: Option<u64> = .None
+    let hwnd = WinUser.get_top_window(0u64)
+    let steps: u64 = 0
+    while hwnd != 0u64 && steps < EXTRAS_LAUNCH_WINDOW_WALK_CAP {
+        steps += 1
+        if extras_is_visible_titled_window(hwnd) {
+            let wpid: u32 = 0u32
+            let _ = WinUser.get_window_thread_process_id(hwnd, mut wpid)
+            if wpid == target_pid {
+                return .Some(hwnd)
+            }
+            if fallback.is_none() && !before_hwnds.contains(hwnd) {
+                let wstart = process_start_time(wpid)
+                if min_start_ft == 0u64 || wstart == 0u64 || wstart + 10_000_000u64 >= min_start_ft {
+                    fallback = .Some(hwnd)
+                }
+            }
+        }
+        hwnd = WinUser.get_window(hwnd, EXTRAS_GW_HWNDNEXT)
+    }
+    fallback
+}
+
+/// Launch a Windows application via `CreateProcessW` and optionally poll for its first visible titled window.
+pub fn launch_app(
+    command: str,
+    args: Vec<str>,
+    cwd: Option<str>,
+    wait_window_ms: u64,
+) -> LaunchResult needs { std.Unsafe, WinUser, WinKernel, WinAdvapi, WinDwm } fails { HarnessError } {
+    let cmd_trimmed = command.trim()
+    if cmd_trimmed.is_empty() {
+        fail HarnessError.new("BAD_ARGS", "launch command must be non-empty")
+    }
+    if extras_contains_nul(cmd_trimmed) {
+        fail HarnessError.new("BAD_ARGS", "launch command must not contain NUL bytes")
+    }
+    if wait_window_ms > EXTRAS_LAUNCH_MAX_WAIT_MS {
+        fail HarnessError.new(
+            "BAD_ARGS",
+            "wait_window_ms ($wait_window_ms) must be <= $EXTRAS_LAUNCH_MAX_WAIT_MS",
+        )
+    }
+    for i in 0..args.len() {
+        if extras_contains_nul(args[i]) {
+            fail HarnessError.new("BAD_ARGS", "launch argument must not contain NUL bytes")
+        }
+    }
+
+    let has_cwd = false
+    let cwd_buf: Vec<u16> = []
+    if cwd is .Some(dir) {
+        let dir_trimmed = dir.trim()
+        if !dir_trimmed.is_empty() {
+            if extras_contains_nul(dir_trimmed) {
+                fail HarnessError.new("BAD_ARGS", "launch cwd must not contain NUL bytes")
+            }
+            cwd_buf = utf8_to_utf16_z(dir_trimmed)
+            has_cwd = true
+        }
+    }
+
+    let cmd_line = extras_build_win_command_line(cmd_trimmed, args)
+    let cmd_u16 = utf8_to_utf16_z(cmd_line)
+    let cmd_len = cmd_u16.len()
+
+    let before_hwnds: Set<u64> = if wait_window_ms > 0 {
+        extras_snapshot_visible_hwnds()
+    } else {
+        Set.new()
+    }
+
+    let start_ns = std.perf.now_ns()
+    let si = StartupInfoW.empty()
+    // STARTF_USESTDHANDLES (0x0100) with null stdio handles + DETACHED_PROCESS (0x0008)
+    // prevents launched child processes from inheriting and corrupting MCP stdio pipes.
+    si.flags = 0x0000_0100u32
+    let pi = ProcessInfo.empty()
+    let cwd_opt: Option<[u16]> = if has_cwd { .Some(cwd_buf.view_of()) } else { .None }
+
+    let created = WinKernel.create_process_w(
+        .None,
+        mut cmd_u16.items.slice_mut(0, cmd_len),
+        0u64,
+        0u64,
+        0i32,
+        0x0000_0008u32,
+        0u64,
+        cwd_opt,
+        mut si,
+        mut pi,
+    )
+    if created == 0i32 {
+        let err_code = WinKernel.get_last_error()
+        fail HarnessError.with_hint(
+            "LAUNCH_FAILED",
+            "CreateProcessW failed for '$cmd_trimmed' (Win32 error $err_code)",
+            "Verify the executable path exists and is accessible.",
+        )
+    }
+
+    let pid = pi.process_id
+    let launch_ft = process_start_time(pid)
+    let idle_ms: u32 = if wait_window_ms == 0 {
+        0u32
+    } else if wait_window_ms < 250u64 {
+        wait_window_ms.to_u32()
+    } else {
+        250u32
+    }
+    if pi.process != 0u64 && idle_ms > 0u32 {
+        let _ = WinKernel.wait_for_input_idle(pi.process, idle_ms)
+    }
+    if pi.thread != 0u64 {
+        let _ = WinKernel.close_handle(pi.thread)
+    }
+    if pi.process != 0u64 {
+        let _ = WinKernel.close_handle(pi.process)
+    }
+
+    let found_hwnd: Option<u64> = .None
+    if wait_window_ms > 0 {
+        loop {
+            let hit = extras_find_launched_window(pid, before_hwnds, launch_ft)
+            if hit is .Some(h) {
+                found_hwnd = .Some(h)
+                break
+            }
+            let elapsed = extras_elapsed_ms_since(start_ns)
+            if elapsed >= wait_window_ms {
+                break
+            }
+            let rem = wait_window_ms - elapsed
+            let step: u32 = if rem < EXTRAS_LAUNCH_POLL_STEP_MS { rem.to_u32() } else { EXTRAS_LAUNCH_POLL_STEP_MS.to_u32() }
+            WinKernel.sleep_ms(step)
+        }
+    }
+
+    LaunchResult {
+        pid,
+        hwnd: found_hwnd,
+        elapsed_ms: extras_elapsed_ms_since(start_ns),
+    }
+}
+
+/// Run a bounded Windows `cmd.exe /c` shell command with captured, byte-capped stdout and stderr.
+pub fn run_shell(command: str, cwd: Option<str>, timeout_ms: u64) -> ShellResult needs { std.sys.Process } fails { HarnessError } {
+    if command.trim().is_empty() {
+        fail HarnessError.new("BAD_ARGS", "shell command must be non-empty")
+    }
+    if extras_contains_nul(command) {
+        fail HarnessError.new("BAD_ARGS", "shell command must not contain NUL bytes")
+    }
+    if timeout_ms < EXTRAS_SHELL_MIN_TIMEOUT_MS || timeout_ms > EXTRAS_SHELL_MAX_TIMEOUT_MS {
+        fail HarnessError.new(
+            "BAD_ARGS",
+            "timeout_ms ($timeout_ms) must be in $EXTRAS_SHELL_MIN_TIMEOUT_MS..=$EXTRAS_SHELL_MAX_TIMEOUT_MS",
+        )
+    }
+
+    let cmd = std.sys.Command.win_shell("cmd.exe", command)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    std.sys.timeout(mut cmd, timeout_ms * 1_000_000u64)
+
+    if cwd is .Some(dir) {
+        let dir_trimmed = dir.trim()
+        if !dir_trimmed.is_empty() {
+            if extras_contains_nul(dir_trimmed) {
+                fail HarnessError.new("BAD_ARGS", "shell cwd must not contain NUL bytes")
+            }
+            std.sys.in_dir(mut cmd, dir_trimmed)
+        }
+    }
+
+    let start_ns = std.perf.now_ns()
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .TimedOut {
+                return ShellResult {
+                    exit_code: -1i32,
+                    stdout: "",
+                    stderr: "",
+                    timed_out: true,
+                    elapsed_ms: extras_elapsed_ms_since(start_ns),
+                    truncated: false,
+                }
+            }
+            let msg = kind.message()
+            fail HarnessError.with_hint(
+                "SHELL_FAILED",
+                "Shell execution failed ($msg): $path",
+                "Verify the working directory exists and cmd.exe is accessible.",
+            )
+        }
+    }
+
+    let (stdout_capped, out_trunc) = extras_cap_utf8_bytes(out.stdout, EXTRAS_SHELL_MAX_OUTPUT_BYTES)
+    let (stderr_capped, err_trunc) = extras_cap_utf8_bytes(out.stderr, EXTRAS_SHELL_MAX_OUTPUT_BYTES)
+
+    let raw_code: i32 = match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 0i32 - number.to_i32()
+        .Unknown => -1i32
+    }
+    let exit_code: i32 = if out.timed_out && raw_code == 0i32 { -1i32 } else { raw_code }
+    let elapsed = if out.elapsed_ms > 0 { out.elapsed_ms } else { extras_elapsed_ms_since(start_ns) }
+
+    ShellResult {
+        exit_code,
+        stdout: stdout_capped,
+        stderr: stderr_capped,
+        timed_out: out.timed_out,
+        elapsed_ms: elapsed,
+        truncated: out_trunc || err_trunc,
+    }
+}

@@ -1,0 +1,361 @@
+/// Shared, OS-independent domain records and text/UTF-16 helpers for BetterComputerUse (Blood).
+namespace bcu
+
+pub const VERSION: str = "2.0.0-blood"
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+pub fn Rect.right(r: Rect) -> i32 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> i32 { r.y + r.h }
+pub fn Rect.area(r: Rect) -> i64 {
+    let ww: i64 = if r.w > 0 { r.w.to_i64() } else { 0 }
+    let hh: i64 = if r.h > 0 { r.h.to_i64() } else { 0 }
+    ww * hh
+}
+pub fn Rect.center_x(r: Rect) -> i32 { r.x + (r.w / 2) }
+pub fn Rect.center_y(r: Rect) -> i32 { r.y + (r.h / 2) }
+pub fn Rect.contains(r: Rect, px: i32, py: i32) -> bool {
+    px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h
+}
+
+@derive(Eq, Show)
+pub struct WindowInfo {
+    pub hwnd: u64
+    pub pid: u32
+    pub process: str
+    pub process_path: str
+    pub title: str
+    pub rect: Rect
+    pub foreground: bool
+    pub minimized: bool
+    pub maximized: bool
+    pub elevated: bool
+}
+
+@derive(Eq, Show)
+pub struct UiaNode {
+    pub runtime_id: Vec<i32>
+    pub control_type: i32
+    pub role: str
+    pub name: str
+    pub automation_id: str
+    pub class_name: str
+    pub rect: Rect
+    pub enabled: bool
+    pub offscreen: bool
+    pub focusable: bool
+    pub focused: bool
+    pub password: bool
+    pub value: Option<str>
+    pub patterns: Vec<str>
+    pub toggle_state: Option<i32>
+    pub selected: Option<bool>
+    pub expand_state: Option<i32>
+    pub value_readonly: Option<bool>
+    pub depth: u32
+}
+
+@derive(Eq, Show)
+pub struct UiaRead {
+    pub nodes: Vec<UiaNode>
+    pub complete: bool
+    pub unreadable: u64
+    pub scanned: u64
+    pub root_name: str
+    pub error: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct DispatchOutcome {
+    pub sent: bool
+    pub via: str
+    pub error: Option<str>
+    pub uncertain: bool
+}
+
+@derive(Eq, Show)
+pub struct Node {
+    pub ref_id: str
+    pub local_id: u64
+    pub runtime_id: Vec<i32>
+    pub role: str
+    pub name: str
+    pub value: Option<str>
+    pub rect: Rect
+    pub enabled: bool
+    pub focused: bool
+    pub password: bool
+    pub actions: Vec<str>
+    pub states: Vec<str>
+    pub depth: u32
+    pub raw_value: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct RefBinding {
+    pub ref_id: str
+    pub local_id: u64
+    pub runtime_id: Vec<i32>
+    pub role: str
+    pub automation_id: str
+    pub name: str
+    pub raw_name: str
+    pub enabled: bool
+}
+
+@derive(Eq, Show)
+pub struct View {
+    pub id: str
+    pub obs_id: str
+    pub origin_x: i32
+    pub origin_y: i32
+    pub native_w: i32
+    pub native_h: i32
+    pub image_w: i32
+    pub image_h: i32
+    pub label: str
+}
+
+pub fn View.to_screen(v: View, x: i32, y: i32) -> Option<(i32, i32)> {
+    if x < 0 || x >= v.image_w || y < 0 || y >= v.image_h || v.image_w <= 0 || v.image_h <= 0 {
+        return .None
+    }
+    let sx = v.origin_x.to_i64() + (x.to_i64() * v.native_w.to_i64()) / v.image_w.to_i64()
+    let sy = v.origin_y.to_i64() + (y.to_i64() * v.native_h.to_i64()) / v.image_h.to_i64()
+    .Some((sx.to_i32(), sy.to_i32()))
+}
+
+pub fn View.to_image(v: View, screen_x: i32, screen_y: i32) -> Option<(i32, i32)> {
+    let dx = screen_x.to_i64() - v.origin_x.to_i64()
+    let dy = screen_y.to_i64() - v.origin_y.to_i64()
+    if dx < 0 || dx >= v.native_w.to_i64() || dy < 0 || dy >= v.native_h.to_i64() || v.native_w <= 0 || v.native_h <= 0 {
+        return .None
+    }
+    let ix = ((dx * 2 + 1) * v.image_w.to_i64()) / (2 * v.native_w.to_i64())
+    let iy = ((dy * 2 + 1) * v.image_h.to_i64()) / (2 * v.native_h.to_i64())
+    .Some((ix.to_i32(), iy.to_i32()))
+}
+
+/// Dense RGB24 image buffer (3 bytes per pixel: R, G, B, row-major top-down).
+pub struct RgbImage {
+    pub width: u32
+    pub height: u32
+    pub data: Vec<u8>
+}
+
+pub fn RgbImage.new_filled(width: u32, height: u32, r: u8, g: u8, b: u8) -> RgbImage {
+    let total = width.to_u64() * height.to_u64() * 3
+    let data: Vec<u8> = Vec.with_capacity(total)
+    for _i in 0..width.to_u64() * height.to_u64() {
+        data.push(r)
+        data.push(g)
+        data.push(b)
+    }
+    RgbImage { width, height, data }
+}
+
+/// Set-of-Mark annotation box in returned-image pixel coordinates.
+@derive(Eq, Show)
+pub struct SomMark {
+    pub mark: u32
+    pub ref_id: str
+    pub role: str
+    pub name: str
+    pub box_rect: Rect
+}
+
+/// Optional filtering criteria for smart `look`.
+@derive(Eq, Show)
+pub struct LookFilter {
+    pub role: Option<str> = .None
+    pub name_contains: Option<str> = .None
+    pub value_contains: Option<str> = .None
+    pub actionable_only: bool = false
+    pub max_nodes: Option<u64> = .None
+}
+
+/// Pre-dispatch refusal or protocol error with a stable code and optional fresh observation JSON.
+@derive(Eq, Show)
+pub struct HarnessError {
+    pub code: str
+    pub message: str
+    pub hint: Option<str> = .None
+    pub fresh_json: Option<str> = .None
+}
+
+pub fn HarnessError.new(code: str, message: str) -> HarnessError {
+    HarnessError { code: code.clone(), message: message.clone(), hint: .None, fresh_json: .None }
+}
+
+pub fn HarnessError.with_hint(code: str, message: str, hint: str) -> HarnessError {
+    HarnessError { code: code.clone(), message: message.clone(), hint: .Some(hint.clone()), fresh_json: .None }
+}
+
+pub fn HarnessError.with_fresh(code: str, message: str, hint: str, fresh_json: str) -> HarnessError {
+    HarnessError { code: code.clone(), message: message.clone(), hint: .Some(hint.clone()), fresh_json: .Some(fresh_json.clone()) }
+}
+
+/// Make untrusted UI text bounded and safe for JSON clients (mirrors Python domain.clean_text).
+pub fn clean_text(value: str, limit: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    let prev_cr = false
+    let n = value.len()
+    let i: u64 = 0
+    while i < n {
+        let b = value.byte(i)
+        if b == '\r' {
+            out.push_byte('\n')
+            prev_cr = true
+            i += 1
+        } else if b == '\n' {
+            if !prev_cr {
+                out.push_byte('\n')
+            }
+            prev_cr = false
+            i += 1
+        } else if b == '\t' {
+            out.push_byte('\t')
+            prev_cr = false
+            i += 1
+        } else if b < 32u8 {
+            out.push_byte(' ')
+            prev_cr = false
+            i += 1
+        } else {
+            out.push_byte(b)
+            prev_cr = false
+            i += 1
+        }
+    }
+    let cleaned = (out.to_str() ?? "").trim()
+    // Count Unicode scalar values for exact character truncation.
+    let char_count: u64 = 0
+    for _c in cleaned.chars() {
+        char_count += 1
+    }
+    if char_count <= limit {
+        return cleaned
+    }
+    if limit == 0 {
+        return ""
+    }
+    let keep = limit - 1
+    let seen: u64 = 0
+    let cut: u64 = 0
+    let c_len = cleaned.len()
+    while cut < c_len && seen < keep {
+        let dec = std.text.decode_char(cleaned, cut)
+        let step = if dec.len > 0 { dec.len } else { 1 }
+        cut += step
+        seen += 1
+    }
+    let prefix: view str = cleaned[0..cut]
+    let res = std.bytes.Bytes.with_capacity(cut + 3)
+    res.push_str(prefix)
+    res.push_str("…")
+    res.to_str() ?? ""
+}
+
+/// ASCII case-folding helper.
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn contains_ci(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    ascii_lower(haystack).contains(ascii_lower(needle))
+}
+
+/// Encode UTF-8 string into NUL-terminated UTF-16LE code units for Win32 W-APIs.
+pub fn utf8_to_utf16_z(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len() + 1)
+    for cp in s.chars() {
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else {
+            let v = cp - 0x10000u32
+            let hi = (0xD800u32 + (v >> 10u32)).to_u16()
+            let lo = (0xDC00u32 + (v & 0x3FFu32)).to_u16()
+            out.push(hi)
+            out.push(lo)
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+/// Decode UTF-16LE code units (stopping at first NUL or `len`) into a valid UTF-8 `str`.
+pub fn utf16_to_utf8(units: [u16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(units.len())
+    let n = units.len()
+    let i: u64 = 0
+    while i < n {
+        let u = units[i].to_u32()
+        if u == 0u32 { break }
+        let cp: u32 = if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1 < n {
+            let lo = units[i + 1].to_u32()
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                i += 1
+                0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+            } else {
+                0xFFFDu32
+            }
+        } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+            0xFFFDu32
+        } else {
+            u
+        }
+        if cp < 0x80u32 {
+            out.push_byte(cp.to_u8())
+        } else if cp < 0x800u32 {
+            out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else if cp < 0x10000u32 {
+            out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+            out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else {
+            out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+            out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Format a 32-byte SHA-256 digest as 64 lowercase hex characters.
+pub fn hex_encode_32(digest: [u8; 32]) -> str {
+    let hex: [u8; 16] = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32u64 {
+        let b = digest[i]
+        out.push_byte(hex[(b >> 4u8).to_u64()])
+        out.push_byte(hex[(b & 0x0Fu8).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+/// Compute lowercase hex SHA-256 of raw bytes.
+pub fn sha256_hex(data: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(data)
+    let digest = h.finish()
+    hex_encode_32(digest)
+}

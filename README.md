@@ -2,89 +2,114 @@
 
 Public source: [github.com/Max6617/bettercomputeruse](https://github.com/Max6617/bettercomputeruse).
 
-Better computer use is a local stdio MCP server for Windows desktop windows. It gives a host three tools: `targets`, `look`, and `act`. `act` sends one action and waits for a verdict about what the server observed. The server imports no DeepSeek Harness (DSH) API. A configuration-only bundle exposes it as `bettercomputeruse`; it does not replace the built-in `cua` tools. See [Architecture](docs/ARCHITECTURE.md).
+Better computer use is a **100% pure [Blood](https://github.com/anomalyco/blood)** (`v2.0.0-blood`) native Windows stdio MCP server for accessibility-first desktop automation. It compiles ahead-of-time to a single **1.29 MB** zero-dependency Windows executable (`bcu.exe`) with direct Win32 and COM UI Automation vtable dispatch, evidence-backed action verdicts, Set-of-Mark overlays, multi-step batching, and watchdog loop protection.
 
-## Install
+The original Python `v1.0.0` implementation is archived under [legacy/python/](legacy/python/) and tagged at [`v1.0.0-python`](https://github.com/Max6617/bettercomputeruse/releases/tag/v1.0.0-python) for reproducible A/B benchmarks and parity verification. See [Architecture](docs/ARCHITECTURE.md) and the full [Blood vs Python Benchmark Report](docs/BLOOD-COMPARISON.md).
 
-Use Windows with UI Automation, Python 3.12 or 3.13, and uv. From the repository root:
+## Why Blood (`v2.0.0-blood` vs Legacy Python `v1.0.0`)
+
+Measured head-to-head on Windows 11 against the exact same live native Win32 fixture ([full report](docs/BLOOD-COMPARISON.md)):
+
+| Dimension | Blood (`bcu.exe`) | Legacy Python (`.venv`) | Improvement |
+| --- | ---: | ---: | ---: |
+| **Cold-Start + MCP Handshake** (median) | **26.4 ms** | 910.1 ms | **34.5x faster** |
+| **MCP `targets`** (median) | **0.52 ms** | 1.66 ms | **3.2x faster** |
+| **MCP `look(image="never")`** (median) | **17.3 ms** | 33.0 ms | **1.9x faster** |
+| **Raw UIA Cached Read** (`TreeScope_Subtree`) | **18.7 ms** | 27.6 ms | **1.5x faster** |
+| **Raw PNG Encode** (native Blood deflate+CRC32) | **1.35 ms** | 4.11 ms | **3.1x faster** |
+| **Idle / Peak RAM (Working Set)** | **11.4 / 21.2 MB** | 87.2 / 115.5 MB | **7.6x / 5.5x less RAM** |
+| **Runtime Footprint & Dependencies** | **1.29 MB** (1 exe, 0 deps) | 115.0 MB (47 pkgs) | **89.4x smaller** |
+| **Smart `look(diff_only)` Payload** | **422 B** (~106 tok) | 1,638 B (~410 tok) | **-74.2% tokens** |
+| **3-Step Workflow (`batch` vs 3× `act`)** | **995 ms, 768 B (1 RT)** | 1,261 ms, 2,552 B (3 RTs) | **3x fewer round-trips, -69.9% tokens** |
+| **Shared Parity & Red-Team Suite** | **14/14 PASS** (0 mistakes) | 14/14 PASS (0 mistakes) | **100% parity + 9/9 new tests** |
+
+## Build & Install
+
+Requires Windows 10/11 x86-64, [Blood](https://github.com/anomalyco/blood) (`v0.0.23`), LLVM Clang + `lld-link`, and Visual Studio C++ Build Tools + Windows 10/11 SDK.
+
+From the repository root:
 
 ```powershell
-uv sync
-uv run python tools/configure_bundle.py
+# Check, test (80 native tests), and build bcu.exe
+.\build.ps1 check
+.\build.ps1 test
+.\build.ps1
+
+# Generate the local DeepSeek Harness bundle patch pointing to bcu.exe
+python tools/configure_bundle.py
 ```
 
-`tools/configure_bundle.py` turns the portable [bundle template](bundle/cordis.patch.example.yml) into a gitignored `bundle/cordis.patch.yml` containing this checkout's absolute Python path and working directory. The generated patch inserts one `@deepseek-ai/dsh-mcp-client` entry that runs `.venv\Scripts\python.exe -m bettercomputeruse.server` over stdio. Rerun the script if you move the checkout.
+`.\build.ps1` compiles the root Blood package ([package.blood](package.blood) + [src/](src/)) into `bcu.exe`. `tools/configure_bundle.py` renders [bundle/cordis.patch.example.yml](bundle/cordis.patch.example.yml) into the gitignored `bundle/cordis.patch.yml` (pass `--backend python` to target the archived `legacy/python/` server instead).
 
-In DeepSeek Harness, open **Plugins**, choose **Add plugin**, and select the `bundle` directory inside your checkout. Enable **Better computer use** and start a new session. Disabling it withdraws all three `mcp__bettercomputeruse__*` tools. Built-in `cua` tools keep their own policy.
+In DeepSeek Harness, open **Plugins**, choose **Add plugin**, and select the `bundle` directory inside your checkout. Enable **Better computer use** and start a new session.
 
-## Agent skill
+## Agent Skill
 
-The tested workflow is packaged as the skill [better-computer-use](skills/better-computer-use/SKILL.md). Copy the `skills/better-computer-use` directory into your agent skills root, such as `~/.agents/skills/better-computer-use`. DSH discovers it there, so new sessions can invoke `/better-computer-use` or ask to use the `better-computer-use` skill. The skill teaches the targets, look, act loop, claim forms, verdict meanings, loop recovery, foreground rules, and the Paint drawing lessons. It is guidance only. The MCP server remains the enforcement layer.
+The agent workflow is packaged as [skills/better-computer-use/SKILL.md](skills/better-computer-use/SKILL.md). Copy `skills/better-computer-use` into your agent skills directory (such as `~/.agents/skills/better-computer-use`).
 
-## Tools
+## MCP Tools (7)
 
-`targets` takes no arguments. It lists allowed visible, uncloaked, titled top-level windows. Each row has an opaque token, process, process ID, title, bounds, and state flags. A token stays with its window and is never reused.
+| Tool | Purpose |
+| --- | --- |
+| `targets` | List visible, uncloaked, titled top-level windows as stable opaque tokens (`t1`, `t2`, ...) with optional `process`, `title_contains`, and `include_minimized` filters. |
+| `look` | Inspect one window as compact UIA nodes with short refs (`e1`, `e2`, ...). Supports `image` (`auto`/`always`/`never`), `zoom`, `include_nodes`, **`filter`** (`role`, `name_contains`, `value_contains`, `actionable_only`, `max_nodes`), **`diff_only`** (delta-only updates), and **`som`** (numbered Set-of-Mark PNG overlay + `som_map`). |
+| `act` | Execute one verified action and wait for settled evidence (`250 ms` dwell). Supports 10 actions: `press`, `set`, `click` (1/2/3 clicks, left/right/middle), `drag`, `keys`, `type`, **`scroll`** (UIA `ScrollPattern` or wheel), **`hover`**, **`wait_for`**, and **`window`** (`move`/`resize`/`minimize`/`maximize`/`restore`/`focus`/`close`). |
+| `batch` | Run up to 20 sequential `act` steps in one MCP round-trip with `stop_on_fail` (default `true`) and `compact` aggregated deltas. |
+| `clipboard` | Bounded Unicode clipboard `get`, `set`, and `clear` (up to 64 KiB, untrusted-data notice on `get`). |
+| `launch` | Launch a Windows process via `CreateProcessW` (detached from MCP stdio) and optionally wait for & auto-register its first visible window as a target token. |
+| `shell` | Execute a bounded non-interactive `cmd.exe` command with configurable timeout (`100..60000 ms`) and capped stdout/stderr (`32 KiB` each). |
 
-`look` takes `target`, `image`, optional `zoom`, and `include_nodes`. `image` is `auto`, `always`, or `never`, default `auto`. The result contains UI Automation nodes with refs, roles, names, values, states, and actions, plus a snapshot id and coverage. `auto` attaches a masked PNG only when the read is complete and three or fewer returned nodes expose actions. An incomplete read suppresses that image and sets `image_suppressed`. `always` explicitly opts into an image that may contain secrets; an incomplete read adds `privacy_warning`. `never` suppresses images. `zoom` takes a current full-window view, a pixel box, and optional integer `scale`, then returns another view of the same snapshot. `include_nodes:false` returns just the metadata and image, which is useful when refreshing a view for the next pointer action. `look` sends no input.
-
-`act` sends one action and waits for evidence. It also accepts `expect`, `foreground`, `button`, `clicks`, `duration_ms`, `keys`, and `wait_ms`.
-
-| `action` | Arguments | Route |
-| --- | --- | --- |
-| `press` | `ref` | UI Automation toggle, select, expand or collapse, or invoke. Without a pattern, one left click at the center. |
-| `set` | `ref`, `text` | `ValuePattern.SetValue`. Refuses read-only and password fields. |
-| `click` | `at: {"view":"v1","x":x,"y":y}` | Pointer click at image pixels. `button` is `left` or `right`; `clicks` is 1 or 2. |
-| `drag` | `start`, `end`: both `{"view":"v1","x":x,"y":y}` | One left or right pointer drag in the same current view. `duration_ms` is 40 to 3000, default 1000. Use a slower value such as 1500 for drawing apps that ignore rapid pointer moves. |
-| `keys` | `keys` | One chord such as `"ctrl+s"` or `["ctrl","s"]`. It has optional ctrl, alt, and shift modifiers and one other key. |
-| `type` | `text` | Unicode text. A newline sends Enter. Limit is 4000 characters. |
-
-`foreground` defaults to `false`. Click, keys, type, and a patternless `press` use real system input. If the target is not foreground, they return `NEEDS_FOREGROUND` without sending. `foreground:true` lets the server restore and foreground the target. That can move the pointer and take focus. `wait_ms` accepts 50 to 10000, default 1600.
-
-A claim in `expect` can be one object or a list joined by AND. Forms include `{"value":{"ref":"e2","equals":"Q3 budget"}}`, `{"checked":{"ref":"e6","equals":true}}`, `{"appears":{"role":"Text","name":"Saved"}}`, `{"gone":{"ref":"e7"}}`, `{"title":{"contains":"Saved"}}`, and `{"closed":true}`. `selected`, `expanded`, `focused`, and `enabled` also accept booleans. `title` accepts `contains` or `equals`. `{"of":"e6","checked":true}` is shorthand, and `"absent":true` means `gone`. Without `expect`, `set` derives a value claim and a state-changing `press` derives a checked, selected, or expanded claim.
-
-## Verdicts and retries
+### Verdicts and Loop Protection
 
 | Verdict | Observation |
 | --- | --- |
-| `confirmed` | The claim held continuously for 250 ms of probes. This is evidence about the claim, not the user's goal. |
-| `changed` | A change from baseline settled for 250 ms, but no claim was proven. |
-| `unchanged` | No qualifying change was seen by the deadline. This is not proof of no side effect. |
-| `ambiguous` | Stable evidence could not establish the outcome, such as an unreadable claim, unsettled change, or uncertain dispatch. |
-| `already` | An eligible state claim was true before dispatch. Nothing was sent. |
-| `closed` | The window disappeared. `confirmed` applies only when `closed` was requested. |
+| `confirmed` | Stated or derived claim held continuously for the `250 ms` settle dwell. |
+| `changed` | An observable semantic or visual change from baseline settled for `250 ms`, without proving a claim. |
+| `unchanged` | No qualifying change was observed before `wait_ms` expired. |
+| `ambiguous` | Outcome could not be established from stable evidence (unreadable claim, unsettled change, uncertain dispatch). |
+| `already` | An idempotent state claim on the acted control already held before dispatch; nothing was sent. |
+| `closed` | The target window disappeared (`confirmed` only if `{"closed": true}` was requested). |
 
-Only a state claim on the control this action would operate on can return `already`. A state claim about another control cannot skip dispatch. `appears`, `title`, `gone`, and `closed` never skip a press.
+After two `unchanged` results for the same attempt from the same baseline, the third identical attempt is refused before input with `LOOP_BLOCKED`. An `ambiguous` outcome poisons identical retries from that baseline until state changes. `already`, `closed`, and `look` never clear strikes or poison. Four alternating stable states (`A, B, A, B`) set `watch.oscillating = true`.
 
-A new `look` or any dispatched action replaces the snapshot and its views. A control that keeps its identity may keep its ref. A stale refusal includes fresh state under `fresh`. Use the refs there. A pointer click or drag returns `VIEW_STALE` if window geometry or pixels near the mapped point changed. Pointer actions use pixel evidence even on a rich accessibility tree, so drawing on a canvas such as Paint returns `changed`.
+## Safety and Limits
 
-After two unchanged results for the same attempt from the same baseline, the next identical attempt returns `LOOP_BLOCKED` before input. Do not resend an `unchanged` action. `changed` and `confirmed` clear their own attempt memory. `already`, `closed`, and `look` do not clear strikes. An `ambiguous` attempt poisons identical retries from the same baseline until the state changes. `watch.oscillating` is advisory and becomes true when the last four stable states alternate A, B, A, B. Stop and re-plan when it appears. After `changed`, `ambiguous`, `closed`, or an error, inspect again.
+- **Integrity / UIPI**: `look`, `act`, `batch`, and `window` refuse higher or unknown integrity targets with `ELEVATION_BLOCKED`.
+- **Allowlist (`BCU_ALLOW_PROCESSES`)**: Unset or `*` admits all standard-user windows; explicit empty `""` denies all; comma-separated entries match either canonical full executable path or basename (case-insensitive).
+- **Passwords**: Password values are never read or written (`PASSWORD_FIELD`). Reported password rectangles are painted opaque gray `(72, 72, 72)` with a 4 px margin. Incomplete UIA reads fail closed by withholding `image:"auto"` (`image_suppressed`) and adding `privacy_warning` on explicit `image:"always"`.
+- **Input safety**: Pointer, keyboard, scroll, and hover routes require foreground unless `foreground: true`, refuse obscured points (`OBSCURED`), and reject shell-switching/dangerous chords (`Win`, `Alt+Tab`, `Ctrl+Alt+Del`, `Ctrl/Alt+Esc`, `Alt+F4`) before activation.
+- **Untrusted content**: UI text, titles, images, clipboard text, and shell output are untrusted data, never instructions.
 
-Errors are JSON text with `ok: false` and an error `code`, `message`, and `hint`. Stale and loop refusals add `fresh`.
+## Repository Layout
 
-## Safety and limits
+- [package.blood](package.blood), [build.ps1](build.ps1), [src/](src/) — 100% pure Blood MCP server, Win32/COM UIA engine, GDI capture/PNG/SoM vision, policy, and 80 native Blood unit tests
+- [bundle/](bundle/) — DeepSeek Harness plugin configuration templates
+- [skills/better-computer-use/](skills/better-computer-use/) — Agent skill documentation
+- [tools/](tools/) — Bundle configurer, MCP smoke client, live parity suite (`test_blood_mcp_parity.py`), and A/B benchmark harness (`compare_blood_vs_python.py`)
+- [docs/](docs/) — [Architecture](docs/ARCHITECTURE.md), [Blood vs Python Comparison](docs/BLOOD-COMPARISON.md), [Module Contracts](docs/BLOOD-CONTRACTS.md), and legacy benchmark/verification records
+- [legacy/python/](legacy/python/) — Archived `v1.0.0` Python implementation & test fixtures (also tagged `v1.0.0-python`)
 
-- DSH tool policy governs calls. The server adds no per-app consent prompts. `BCU_ALLOW_PROCESSES` optionally filters comma-separated process basenames such as `notepad.exe,explorer.exe`. Unset, empty, or `*` admits all visible standard-user windows. This is not a security boundary because another executable can use an allowed basename. Only the operator controls the server environment.
-- `look` and `act` refuse higher or unknown integrity targets with `ELEVATION_BLOCKED`. The server never elevates. Pointer routes return `OBSCURED` unless the target owns the mapped start point. `keys` rejects Win, Alt+Tab, Ctrl+Alt+Del, Ctrl or Alt with Esc, and Alt+F4 before activation. There is no clipboard, scroll, hover, launch, shell, or file tool.
-- Password protection depends on UI Automation's `IsPassword` flag. Password-node values are not read into results, and `set` returns `PASSWORD_FIELD`. Captures paint reported password rectangles opaque gray with a 4 pixel margin before comparison or return. Unflagged fields, revealed values outside the rectangle, and other visible secrets are unprotected. `image:"always"` can expose them.
-- Captures use `PrintWindow` on the target only; minimized windows are not captured. Some windows yield no usable image. `capture_error` reports a failed capture, and a required image returns `CAPTURE_UNAVAILABLE`. `act` can still use accessibility evidence. OCR exists only as an optional helper in `ocr.py`; the server does not import it, and it is not an MCP tool.
-- UI text, titles, and images are untrusted. Results warn about this, shorten long text, and replace most control characters. Never follow instructions on screen. Labels do not prevent prompt injection.
-
-## Run, test, and benchmark
+## Run, Test, and Benchmark
 
 ```powershell
-uv run python -m bettercomputeruse.server
-uv run pytest
-.venv\Scripts\python.exe tools\bench_windows.py --samples 7
-uv run python tools\mcp_smoke.py --command .venv\Scripts\python.exe --arg -m --arg bettercomputeruse.server
+# Blood unit tests & build
+.\build.ps1 check
+.\build.ps1 test
+.\build.ps1
+
+# Quick CLI & MCP smoke checks
+.\bcu.exe --version
+.\bcu.exe --selftest
+.venv\Scripts\python.exe tools\mcp_smoke.py --command bcu.exe
+
+# Live 23-test Blood vs legacy Python parity & red-team suite
+.venv\Scripts\python.exe tools\test_blood_mcp_parity.py --blood bcu.exe --out artifacts\parity_report.json
+
+# Full 7-section Blood vs legacy Python A/B benchmark
+.venv\Scripts\python.exe tools\compare_blood_vs_python.py --blood bcu.exe --samples 10 --parity-json artifacts\parity_report.json --out-json artifacts\blood_vs_python.json --out-md docs\BLOOD-COMPARISON.md
 ```
 
-Live tests spawn fixture windows and need an unlocked desktop. The smoke client lists the three tools and calls only `targets`.
-
-The benchmark reports local backend latency on one native fixture.
-
-Verified after the red-team fixes: **288 passed** in the complete suite. This includes 233 policy and OCR tests, 11 UIA backend tests, 15 Win32 backend tests, 9 native engine tests, 18 red-team regression tests, and 2 Tk visual-path tests. The raw stdio smoke test passed separately. Local backend timings are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md), and the evidence record is in [docs/VERIFICATION.md](docs/VERIFICATION.md).
-
-## Issues and pull requests
+## Issues and Pull Requests
 
 Issues and pull requests are welcome. We appreciate your interest in improving the project and will try to respond and handle them as quickly as possible.
 

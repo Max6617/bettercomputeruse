@@ -1,0 +1,433 @@
+/// Unit tests for JsonWriter, domain wire formatters, and MCP JSON-RPC 2.0 responses.
+namespace bcu
+
+priv fn jw_assert_single_line_valid_json(s: str) fails { std.json.Bad } {
+    assert !s.contains("\n")
+    assert !s.contains("\r")
+    let doc = std.json.Doc.parse(s)?
+    assert !doc.is_empty()
+}
+
+test "json_wire JsonWriter handles nested objects, arrays, escapes, and floats" {
+    let w = JsonWriter.new()
+    w.obj_begin()
+    w.kv_str("text", "line1\nline2\t\"quoted\"\\slash\x01end")
+    w.kv_i64("neg", -42)
+    w.kv_u64("pos", 123456789u64)
+    w.kv_f64("ratio", 0.25)
+    w.kv_bool("ok", true)
+    w.kv_bool("nope", false)
+    w.kv_null("empty")
+    w.kv_raw("raw_arr", "[1,2,3]")
+    w.key("nested")
+    w.arr_begin()
+    w.obj_begin()
+    w.kv_str("k", "v")
+    w.obj_end()
+    w.obj_begin()
+    w.obj_end()
+    w.val_str("tail")
+    w.arr_end()
+    w.obj_end()
+    let out = w.finish()
+    jw_assert_single_line_valid_json(out)?
+
+    let c = std.json.Cursor.new(out)
+    assert c.field("text")?.as_str()? == "line1\nline2\t\"quoted\"\\slash\x01end"
+    assert c.field("neg")?.as_i64()? == -42
+    assert c.field("pos")?.as_u64()? == 123456789u64
+    assert c.field("ratio")?.as_f64()? == 0.25
+    assert c.field("ok")?.as_bool()? == true
+    assert c.field("nope")?.as_bool()? == false
+    c.field("empty")?.as_null()?
+    let raw_arr = c.field("raw_arr")?
+    assert raw_arr.index(0)?.as_i64()? == 1
+    assert raw_arr.index(2)?.as_i64()? == 3
+    let nested = c.field("nested")?
+    assert nested.index(0)?.field("k")?.as_str()? == "v"
+    assert nested.index(2)?.as_str()? == "tail"
+}
+
+test "json_wire write_node_wire omits password values and respects include_ref" {
+    let normal = Node {
+        ref_id: "e3",
+        local_id: 3,
+        runtime_id: [1, 2],
+        role: "Edit",
+        name: "Username",
+        value: .Some("alice"),
+        rect: Rect { x: 10, y: 20, w: 100, h: 30 },
+        enabled: true,
+        focused: true,
+        password: false,
+        actions: ["value", "set"],
+        states: [],
+        depth: 2,
+        raw_value: .Some("alice"),
+    }
+    let w1 = JsonWriter.new()
+    write_node_wire(mut w1, normal, true)
+    let j1 = w1.finish()
+    jw_assert_single_line_valid_json(j1)?
+    let c1 = std.json.Cursor.new(j1)
+    assert c1.field("ref")?.as_str()? == "e3"
+    assert c1.field("role")?.as_str()? == "Edit"
+    assert c1.field("name")?.as_str()? == "Username"
+    assert c1.field("value")?.as_str()? == "alice"
+    assert c1.field("enabled")?.as_bool()? == true
+    assert c1.field("focused")?.as_bool()? == true
+    assert c1.get_field("password")?.is_none()
+    assert c1.field("actions")?.index(0)?.as_str()? == "value"
+    assert c1.field("actions")?.index(1)?.as_str()? == "set"
+
+    let secret = Node {
+        ref_id: "e4",
+        local_id: 4,
+        runtime_id: [1, 3],
+        role: "Edit",
+        name: "Password",
+        value: .Some("super-secret-do-not-leak"),
+        rect: Rect { x: 10, y: 60, w: 100, h: 30 },
+        enabled: true,
+        focused: false,
+        password: true,
+        actions: [],
+        states: [],
+        depth: 2,
+        raw_value: .Some("super-secret-do-not-leak"),
+    }
+    let w2 = JsonWriter.new()
+    write_node_wire(mut w2, secret, false)
+    let j2 = w2.finish()
+    jw_assert_single_line_valid_json(j2)?
+    assert !j2.contains("super-secret")
+    let c2 = std.json.Cursor.new(j2)
+    assert c2.get_field("ref")?.is_none()
+    assert c2.get_field("value")?.is_none()
+    assert c2.field("password")?.as_bool()? == true
+}
+
+test "json_wire write_node_delta formats added, removed, and changed" {
+    let added_node = Node {
+        ref_id: "e9",
+        local_id: 9,
+        runtime_id: [9],
+        role: "Text",
+        name: "Saved",
+        value: .None,
+        rect: Rect { x: 0, y: 0, w: 50, h: 20 },
+        enabled: true,
+        focused: false,
+        password: false,
+        actions: [],
+        states: [],
+        depth: 1,
+        raw_value: .None,
+    }
+    let delta = NodeDelta {
+        added: [added_node],
+        removed: ["e2"],
+        changed: [
+            NodeChange {
+                ref_id: "e5",
+                fields: ["value", "focused"],
+                value: .Some("updated"),
+            },
+        ],
+    }
+    let w = JsonWriter.new()
+    write_node_delta(mut w, delta)
+    let j = w.finish()
+    jw_assert_single_line_valid_json(j)?
+    let c = std.json.Cursor.new(j)
+    assert c.field("added")?.index(0)?.field("ref")?.as_str()? == "e9"
+    assert c.field("added")?.index(0)?.field("name")?.as_str()? == "Saved"
+    assert c.field("removed")?.index(0)?.as_str()? == "e2"
+    let ch = c.field("changed")?.index(0)?
+    assert ch.field("ref")?.as_str()? == "e5"
+    assert ch.field("fields")?.index(0)?.as_str()? == "value"
+    assert ch.field("fields")?.index(1)?.as_str()? == "focused"
+    assert ch.field("value")?.as_str()? == "updated"
+}
+
+test "json_wire write_view_meta and write_som_marks" {
+    let v = View {
+        id: "v1",
+        obs_id: "s3",
+        origin_x: 100,
+        origin_y: 200,
+        native_w: 1600,
+        native_h: 900,
+        image_w: 1280,
+        image_h: 720,
+        label: "window",
+    }
+    let wv = JsonWriter.new()
+    write_view_meta(mut wv, v)
+    let jv = wv.finish()
+    jw_assert_single_line_valid_json(jv)?
+    let cv = std.json.Cursor.new(jv)
+    assert cv.field("id")?.as_str()? == "v1"
+    assert cv.field("observation")?.as_str()? == "s3"
+    assert cv.field("image_size")?.index(0)?.as_i64()? == 1280
+    assert cv.field("image_size")?.index(1)?.as_i64()? == 720
+    assert cv.field("source_px")?.index(0)?.as_i64()? == 100
+    assert cv.field("source_px")?.index(3)?.as_i64()? == 900
+    assert cv.field("label")?.as_str()? == "window"
+
+    let marks: Vec<SomMark> = [
+        SomMark {
+            mark: 1u32,
+            ref_id: "e1",
+            role: "Button",
+            name: "Save",
+            box_rect: Rect { x: 12, y: 34, w: 80, h: 28 },
+        },
+    ]
+    let ws = JsonWriter.new()
+    write_som_marks(mut ws, marks)
+    let js = ws.finish()
+    jw_assert_single_line_valid_json(js)?
+    let cs = std.json.Cursor.new(js)
+    let m0 = cs.index(0)?
+    assert m0.field("mark")?.as_u64()? == 1
+    assert m0.field("ref")?.as_str()? == "e1"
+    assert m0.field("role")?.as_str()? == "Button"
+    assert m0.field("name")?.as_str()? == "Save"
+    assert m0.field("box")?.index(2)?.as_i64()? == 80
+}
+
+test "json_wire format_error_json includes hint and fresh when present" {
+    let err1 = HarnessError.new("BAD_ARGS", "missing target")
+    let j1 = format_error_json(err1)
+    jw_assert_single_line_valid_json(j1)?
+    let c1 = std.json.Cursor.new(j1)
+    assert c1.field("ok")?.as_bool()? == false
+    assert c1.field("error")?.field("code")?.as_str()? == "BAD_ARGS"
+    assert c1.field("error")?.field("message")?.as_str()? == "missing target"
+    assert c1.field("error")?.get_field("hint")?.is_none()
+    assert c1.get_field("fresh")?.is_none()
+
+    let err2 = HarnessError.with_fresh("REF_STALE", "stale ref", "use fresh refs", "{\"ok\":true,\"snapshot\":\"s2\"}")
+    let j2 = format_error_json(err2)
+    jw_assert_single_line_valid_json(j2)?
+    let c2 = std.json.Cursor.new(j2)
+    assert c2.field("error")?.field("hint")?.as_str()? == "use fresh refs"
+    assert c2.field("fresh")?.field("snapshot")?.as_str()? == "s2"
+}
+
+test "json_wire mcp_initialize_result echoes protocol version and exact server name" {
+    let j1 = mcp_initialize_result("2025-06-18")
+    jw_assert_single_line_valid_json(j1)?
+    let c1 = std.json.Cursor.new(j1)
+    assert c1.field("protocolVersion")?.as_str()? == "2025-06-18"
+    assert c1.field("serverInfo")?.field("name")?.as_str()? == "bettercomputeruse"
+    assert c1.field("serverInfo")?.field("title")?.as_str()? == "Better computer use (Blood)"
+    assert c1.field("serverInfo")?.field("version")?.as_str()? == "2.0.0-blood"
+    assert c1.field("capabilities")?.field("tools")?.kind()? == std.json.Kind.Object
+    assert !c1.field("instructions")?.as_str()?.is_empty()
+
+    let j2 = mcp_initialize_result("")
+    jw_assert_single_line_valid_json(j2)?
+    let c2 = std.json.Cursor.new(j2)
+    assert c2.field("protocolVersion")?.as_str()? == "2025-03-26"
+}
+
+test "json_wire mcp_tools_list_result exposes all 7 tools with valid schemas and annotations" {
+    let j = mcp_tools_list_result()
+    jw_assert_single_line_valid_json(j)?
+    let c = std.json.Cursor.new(j)
+    let tools = c.field("tools")?
+
+    let expected_names: [str; 7] = ["targets", "look", "act", "batch", "clipboard", "launch", "shell"]
+    let count: u64 = 0
+    for idx in 0..7u64 {
+        let t = tools.index(idx)?
+        assert t.field("name")?.as_str()? == expected_names[idx]
+        assert !t.field("description")?.as_str()?.is_empty()
+        let schema = t.field("inputSchema")?
+        assert schema.field("type")?.as_str()? == "object"
+        assert schema.field("properties")?.kind()? == std.json.Kind.Object
+        let ann = t.field("annotations")?
+        let _ro = ann.field("readOnlyHint")?.as_bool()?
+        let _des = ann.field("destructiveHint")?.as_bool()?
+        let _id = ann.field("idempotentHint")?.as_bool()?
+        let _ow = ann.field("openWorldHint")?.as_bool()?
+        count += 1
+    }
+    assert count == 7
+
+    // Verify key properties and annotations on each tool
+    let t_targets = tools.index(0)?
+    assert t_targets.field("annotations")?.field("readOnlyHint")?.as_bool()? == true
+    assert t_targets.field("annotations")?.field("destructiveHint")?.as_bool()? == false
+    assert t_targets.field("inputSchema")?.field("properties")?.get_field("process")?.is_some()
+    assert t_targets.field("inputSchema")?.field("properties")?.get_field("title_contains")?.is_some()
+    assert t_targets.field("inputSchema")?.field("properties")?.get_field("include_minimized")?.is_some()
+
+    let t_look = tools.index(1)?
+    assert t_look.field("annotations")?.field("readOnlyHint")?.as_bool()? == true
+    let look_props = t_look.field("inputSchema")?.field("properties")?
+    assert look_props.get_field("target")?.is_some()
+    assert look_props.get_field("image")?.is_some()
+    assert look_props.get_field("zoom")?.is_some()
+    assert look_props.get_field("include_nodes")?.is_some()
+    assert look_props.get_field("filter")?.is_some()
+    assert look_props.get_field("diff_only")?.is_some()
+    assert look_props.get_field("som")?.is_some()
+
+    let t_act = tools.index(2)?
+    assert t_act.field("annotations")?.field("destructiveHint")?.as_bool()? == true
+    let act_props = t_act.field("inputSchema")?.field("properties")?
+    assert act_props.get_field("action")?.is_some()
+    assert act_props.get_field("direction")?.is_some()
+    assert act_props.get_field("amount")?.is_some()
+    assert act_props.get_field("op")?.is_some()
+    assert act_props.get_field("clicks")?.is_some()
+
+    let t_batch = tools.index(3)?
+    let batch_props = t_batch.field("inputSchema")?.field("properties")?
+    assert batch_props.get_field("steps")?.is_some()
+    assert batch_props.get_field("stop_on_fail")?.is_some()
+    assert batch_props.get_field("compact")?.is_some()
+
+    let t_clip = tools.index(4)?
+    assert t_clip.field("annotations")?.field("destructiveHint")?.as_bool()? == false
+    assert t_clip.field("inputSchema")?.field("properties")?.get_field("op")?.is_some()
+
+    let t_launch = tools.index(5)?
+    assert t_launch.field("annotations")?.field("openWorldHint")?.as_bool()? == true
+    assert t_launch.field("inputSchema")?.field("properties")?.get_field("wait_window_ms")?.is_some()
+
+    let t_shell = tools.index(6)?
+    assert t_shell.field("annotations")?.field("openWorldHint")?.as_bool()? == true
+    assert t_shell.field("inputSchema")?.field("properties")?.get_field("timeout_ms")?.is_some()
+}
+
+test "json_wire mcp_tool_content_result encodes text and optional base64 image" {
+    let payload = "{\"ok\":true,\"msg\":\"hi\\nthere\"}"
+    let j_text = mcp_tool_content_result(payload, .None, "image/png", false)
+    jw_assert_single_line_valid_json(j_text)?
+    let c1 = std.json.Cursor.new(j_text)
+    assert c1.field("isError")?.as_bool()? == false
+    let content1 = c1.field("content")?
+    assert content1.index(0)?.field("type")?.as_str()? == "text"
+    assert content1.index(0)?.field("text")?.as_str()? == payload
+
+    let fake_png: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8]
+    let j_img = mcp_tool_content_result(payload, .Some(fake_png), "image/png", true)
+    jw_assert_single_line_valid_json(j_img)?
+    let c2 = std.json.Cursor.new(j_img)
+    assert c2.field("isError")?.as_bool()? == true
+    let content2 = c2.field("content")?
+    assert content2.index(1)?.field("type")?.as_str()? == "image"
+    assert content2.index(1)?.field("data")?.as_str()? == "iVBORw=="
+    assert content2.index(1)?.field("mimeType")?.as_str()? == "image/png"
+}
+
+test "json_wire mcp_jsonrpc_ok and mcp_jsonrpc_err envelopes" {
+    let ok_line = mcp_jsonrpc_ok("42", mcp_initialize_result("2025-03-26"))
+    jw_assert_single_line_valid_json(ok_line)?
+    let cok = std.json.Cursor.new(ok_line)
+    assert cok.field("jsonrpc")?.as_str()? == "2.0"
+    assert cok.field("id")?.as_i64()? == 42
+    assert cok.field("result")?.field("serverInfo")?.field("name")?.as_str()? == "bettercomputeruse"
+
+    let ok_str_id = mcp_jsonrpc_ok("\"req-7\"", "{}")
+    jw_assert_single_line_valid_json(ok_str_id)?
+    let cstr = std.json.Cursor.new(ok_str_id)
+    assert cstr.field("id")?.as_str()? == "req-7"
+
+    let err_line = mcp_jsonrpc_err("null", -32700, "Parse error: bad \"json\"\nline")
+    jw_assert_single_line_valid_json(err_line)?
+    let cerr = std.json.Cursor.new(err_line)
+    assert cerr.field("jsonrpc")?.as_str()? == "2.0"
+    cerr.field("id")?.as_null()?
+    assert cerr.field("error")?.field("code")?.as_i64()? == -32700
+    assert cerr.field("error")?.field("message")?.as_str()? == "Parse error: bad \"json\"\nline"
+}
+
+test "json_wire edge cases: floats, unicode, empty values, base64 roundtrip, and exact tool count" {
+    let w = JsonWriter.new()
+    w.obj_begin()
+    w.kv_f64("zero", 0.0)
+    w.kv_f64("neg", -12.5)
+    w.kv_f64("nan", 0.0 / 0.0)
+    w.kv_f64("inf", 1.0 / 0.0)
+    w.kv_str("uni", "Ümlaut — 日本語 🚀\r\n\t\x00\x1f")
+    w.key("empty_arr")
+    w.arr_begin()
+    w.arr_end()
+    w.key("empty_obj")
+    w.obj_begin()
+    w.obj_end()
+    w.obj_end()
+    let j = w.finish()
+    jw_assert_single_line_valid_json(j)?
+    let c = std.json.Cursor.new(j)
+    assert c.field("zero")?.as_f64()? == 0.0
+    assert c.field("neg")?.as_f64()? == -12.5
+    c.field("nan")?.as_null()?
+    c.field("inf")?.as_null()?
+    assert c.field("uni")?.as_str()? == "Ümlaut — 日本語 🚀\r\n\t\x00\x1f"
+    assert c.field("empty_arr")?.kind()? == std.json.Kind.Array
+    assert c.field("empty_obj")?.kind()? == std.json.Kind.Object
+
+    // Blank value omitted on write_node_wire
+    let blank_val_node = Node {
+        ref_id: "e1",
+        local_id: 1,
+        runtime_id: [1],
+        role: "Edit",
+        name: "Empty",
+        value: .Some("   \r\n\t  "),
+        rect: Rect { x: 0, y: 0, w: 10, h: 10 },
+        enabled: true,
+        focused: false,
+        password: false,
+        actions: [],
+        states: ["unchecked"],
+        depth: 0,
+        raw_value: .Some("   "),
+    }
+    let wn = JsonWriter.new()
+    write_node_wire(mut wn, blank_val_node, true)
+    let jn = wn.finish()
+    jw_assert_single_line_valid_json(jn)?
+    let cn = std.json.Cursor.new(jn)
+    assert cn.get_field("value")?.is_none()
+    assert cn.field("states")?.index(0)?.as_str()? == "unchecked"
+
+    // Base64 roundtrip & default mime when empty
+    let raw_bytes: Vec<u8> = [0x00u8, 0x01u8, 0x7Fu8, 0x80u8, 0xFEu8, 0xFFu8]
+    let res_img = mcp_tool_content_result("{}", .Some(raw_bytes.clone()), "", false)
+    jw_assert_single_line_valid_json(res_img)?
+    let ci = std.json.Cursor.new(res_img)
+    let img_block = ci.field("content")?.index(1)?
+    assert img_block.field("mimeType")?.as_str()? == "image/png"
+    let b64_str = img_block.field("data")?.as_str()?
+    let decoded = std.enc.base64_decode_vec(b64_str, std.enc.Base64.Standard)?
+    assert decoded == raw_bytes
+
+    // Exact 7 tools in tools/list (no extra 8th tool)
+    let list_json = mcp_tools_list_result()
+    let ct = std.json.Cursor.new(list_json)
+    let tools_cur = ct.field("tools")?
+    let n_tools: u64 = 0
+    while tools_cur.next_elem()? is .Some(_elem) {
+        n_tools += 1
+    }
+    assert n_tools == 7
+
+    // Blank id/result fallbacks
+    let ok_fb = mcp_jsonrpc_ok("  ", "")
+    jw_assert_single_line_valid_json(ok_fb)?
+    let cfb = std.json.Cursor.new(ok_fb)
+    cfb.field("id")?.as_null()?
+    assert cfb.field("result")?.kind()? == std.json.Kind.Object
+
+    let err_fb = mcp_jsonrpc_err(" \"req-2\" ", -32601, "Method not found")
+    jw_assert_single_line_valid_json(err_fb)?
+    let cef = std.json.Cursor.new(err_fb)
+    assert cef.field("id")?.as_str()? == "req-2"
+}

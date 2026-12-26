@@ -1,0 +1,144 @@
+namespace bcu
+
+test "extras: run_shell executes echo hello-blood" {
+    provide { std.sys.Host } {
+        let res = run_shell("echo hello-blood", .None, 5000)?
+        assert res.exit_code == 0i32
+        assert res.stdout.contains("hello-blood")
+        assert !res.timed_out
+        assert !res.truncated
+    }
+}
+
+test "extras: run_shell captures non-zero exit code and stderr" {
+    provide { std.sys.Host } {
+        let res = run_shell("echo oops 1>&2 && exit /b 7", .None, 5000)?
+        assert res.exit_code == 7i32
+        assert res.stderr.contains("oops")
+        assert !res.timed_out
+    }
+}
+
+test "extras: run_shell accepts valid cwd" {
+    provide { std.sys.Host } {
+        let res = run_shell("echo cwd-ok", .Some("."), 5000)?
+        assert res.exit_code == 0i32
+        assert res.stdout.contains("cwd-ok")
+    }
+}
+
+test "extras: run_shell rejects empty command" {
+    provide { std.sys.Host } {
+        let r = try run_shell("   ", .None, 5000)
+        assert r is .Err(HarnessError { code, .. }) && code == "BAD_ARGS"
+    }
+}
+
+test "extras: run_shell validates timeout bounds" {
+    provide { std.sys.Host } {
+        let low0 = try run_shell("echo hi", .None, 0)
+        assert low0 is .Err(HarnessError { code, .. }) && code == "BAD_ARGS"
+
+        let low99 = try run_shell("echo hi", .None, 99)
+        assert low99 is .Err(HarnessError { code, .. }) && code == "BAD_ARGS"
+
+        let high = try run_shell("echo hi", .None, 60001)
+        assert high is .Err(HarnessError { code, .. }) && code == "BAD_ARGS"
+    }
+}
+
+test "extras: run_shell handles invalid cwd cleanly" {
+    provide { std.sys.Host } {
+        let r = try run_shell("echo hi", .Some("Z:\\nonexistent_bcu_dir_99999"), 5000)
+        assert r is .Err(HarnessError { code, .. }) && code == "SHELL_FAILED"
+    }
+}
+
+test "extras: run_shell enforces timeout" {
+    provide { std.sys.Host } {
+        let res = run_shell("ping -n 5 127.0.0.1 >nul", .None, 250)?
+        assert res.timed_out
+    }
+}
+
+test "extras: quote_win_arg handles spaces, quotes, backslashes, and empty" {
+    assert extras_quote_win_arg("notepad.exe") == "notepad.exe"
+    assert extras_quote_win_arg("") == "\"\""
+    assert extras_quote_win_arg("C:\\Program Files\\App\\app.exe") == "\"C:\\Program Files\\App\\app.exe\""
+    assert extras_quote_win_arg("a\"b") == "\"a\\\"b\""
+    assert extras_quote_win_arg("C:\\dir\\") == "C:\\dir\\"
+    assert extras_quote_win_arg("C:\\my dir\\") == "\"C:\\my dir\\\\\""
+    assert extras_quote_win_arg("a\\\"b") == "\"a\\\\\\\"b\""
+}
+
+test "extras: build_win_command_line joins command and quoted args" {
+    let args: Vec<str> = ["--flag", "hello world", ""]
+    let line = extras_build_win_command_line("C:\\My Tools\\run.exe", args)
+    assert line == "\"C:\\My Tools\\run.exe\" --flag \"hello world\" \"\""
+}
+
+test "extras: truncate_chars and cap_utf8_bytes respect UTF-8 boundaries" {
+    assert extras_truncate_chars("abcdef", 4) == "abcd"
+    assert extras_truncate_chars("äöü🚀x", 4) == "äöü🚀"
+    assert extras_truncate_chars("short", 100) == "short"
+
+    // Each emoji is 4 UTF-8 bytes; cap at 5 bytes must back off to 4 bytes (1 emoji).
+    let (s1, t1) = extras_cap_utf8_bytes("🚀🎉", 5)
+    assert t1
+    assert s1 == "🚀"
+    assert s1.len() == 4
+
+    let (s2, t2) = extras_cap_utf8_bytes("hello", 5)
+    assert !t2
+    assert s2 == "hello"
+
+    let big = std.bytes.Bytes.with_capacity(40000)
+    for _i in 0..40000u64 {
+        big.push_byte('x')
+    }
+    let big_s = big.to_str()?
+    let (s3, t3) = extras_cap_utf8_bytes(big_s, 32768)
+    assert t3
+    assert s3.len() == 32768
+}
+
+test "extras: launch_app validates command and wait_window_ms" {
+    provide { std.Unsafe, WinAll } {
+        let r1 = try launch_app("   ", [], .None, 0)
+        assert r1 is .Err(HarnessError { code, .. }) && code == "BAD_ARGS"
+
+        let r2 = try launch_app("notepad.exe", [], .None, 15001)
+        assert r2 is .Err(HarnessError { code, .. }) && code == "BAD_ARGS"
+
+        let r3 = try launch_app("C:\\nonexistent_bcu_exe_99999.exe", [], .None, 0)
+        assert r3 is .Err(HarnessError { code, .. }) && code == "LAUNCH_FAILED"
+    }
+}
+
+test "extras: launch_app spawns cmd.exe cleanly via CreateProcessW" {
+    provide { std.Unsafe, WinAll } {
+        let args: Vec<str> = ["/c", "exit", "0"]
+        let res = launch_app("cmd.exe", args, .None, 0)?
+        assert res.pid > 0u32
+        assert res.hwnd is .None
+    }
+}
+
+test "extras: clipboard_set rejects oversize text without touching clipboard" {
+    provide { std.Unsafe, WinUser, WinKernel } {
+        let big = std.bytes.Bytes.with_capacity(65537)
+        for _i in 0..65537u64 {
+            big.push_byte('a')
+        }
+        let s = big.to_str()?
+        let r = try clipboard_set(s)
+        assert r is .Err(HarnessError { code, .. }) && code == "BAD_ARGS"
+    }
+}
+
+test "extras: clipboard_get read-only call succeeds" {
+    provide { std.Unsafe, WinUser, WinKernel } {
+        let got = clipboard_get(64)?
+        assert extras_count_chars(got) <= 64
+    }
+}

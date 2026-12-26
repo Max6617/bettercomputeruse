@@ -1,0 +1,27 @@
+namespace bcu
+
+test "win64 C-ABI struct sizes match Windows SDK" {
+    assert std.mem.size_of<WinRect>() == 16
+    assert std.mem.size_of<WinPoint>() == 8
+    assert std.mem.size_of<Guid>() == 16
+    assert std.mem.size_of<WinFileTime>() == 8
+    assert std.mem.size_of<WinInput>() == 40
+    assert std.mem.size_of<BitmapInfo>() == 44
+    assert std.mem.size_of<WinVariant>() == 24
+    assert std.mem.size_of<StartupInfoW>() == 104
+    assert std.mem.size_of<ProcessInfo>() == 24
+}
+
+test "clean_text normalizes control chars and truncates by scalar count" {
+    assert clean_text("  hello\r\nworld\x01!  ", 50) == "hello\nworld !"
+    assert clean_text("abcdef", 4) == "abc…"
+    assert clean_text("äöüé", 3) == "äö…"
+}
+
+test "utf8 <-> utf16 round-trip including non-BMP emoji" {
+    let sample = "Hallo Welt — 日本語 🚀"
+    let u16s = utf8_to_utf16_z(sample)
+    assert u16s[u16s.len() - 1] == 0u16
+    let back = utf16_to_utf8(u16s)
+    assert back == sample
+}

@@ -1,0 +1,407 @@
+namespace bcu
+
+priv fn cap_test_read_u32_be(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24u32)
+        | (buf[off + 1].to_u32() << 16u32)
+        | (buf[off + 2].to_u32() << 8u32)
+        | buf[off + 3].to_u32()
+}
+
+priv fn cap_test_add_u8_wrap(a: u8, b: u8) -> u8 {
+    (a.to_u16() + b.to_u16()).to_u8()
+}
+
+/// Build a non-uniform RGB gradient image for deterministic vision tests.
+priv fn cap_test_make_gradient(w: u32, h: u32) -> RgbImage {
+    let data: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 3)
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            data.push(((x * 17 + y * 3) % 256).to_u8())
+            data.push(((y * 29 + x * 5) % 256).to_u8())
+            data.push((((x + y) * 11) % 256).to_u8())
+        }
+    }
+    RgbImage { width: w, height: h, data }
+}
+
+test "capture encode_png magic, IHDR, IDAT, IEND, CRCs, and lossless Sub round-trip" {
+    let img = cap_test_make_gradient(23u32, 17u32)
+    let png = encode_png(img)
+
+    // Verify 8-byte PNG signature.
+    assert png.len() > 8 + 25 + 12 + 12
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    for i in 0..8u64 {
+        assert png[i] == sig[i]
+    }
+
+    // Parse IHDR at offset 8.
+    let ihdr_len = cap_test_read_u32_be(png, 8)
+    assert ihdr_len == 13u32
+    assert png[12] == 'I' && png[13] == 'H' && png[14] == 'D' && png[15] == 'R'
+    assert cap_test_read_u32_be(png, 16) == 23u32
+    assert cap_test_read_u32_be(png, 20) == 17u32
+    assert png[24] == 8u8 // 8-bit
+    assert png[25] == 2u8 // RGB
+    assert png[26] == 0u8
+    assert png[27] == 0u8
+    assert png[28] == 0u8
+    let ihdr_crc = cap_test_read_u32_be(png, 29)
+    assert ihdr_crc == std.hash.crc32(png.view_of()[12..29])
+
+    // Parse IDAT at offset 33.
+    let idat_off: u64 = 33
+    let idat_len = cap_test_read_u32_be(png, idat_off).to_u64()
+    assert idat_len > 0
+    assert png[idat_off + 4] == 'I'
+    assert png[idat_off + 5] == 'D'
+    assert png[idat_off + 6] == 'A'
+    assert png[idat_off + 7] == 'T'
+    let idat_data_start = idat_off + 8
+    let idat_data_end = idat_data_start + idat_len
+    let idat_crc = cap_test_read_u32_be(png, idat_data_end)
+    assert idat_crc == std.hash.crc32(png.view_of()[idat_off + 4..idat_data_end])
+
+    // Parse IEND right after IDAT.
+    let iend_off = idat_data_end + 4
+    assert iend_off + 12 == png.len()
+    assert cap_test_read_u32_be(png, iend_off) == 0u32
+    assert png[iend_off + 4] == 'I'
+    assert png[iend_off + 5] == 'E'
+    assert png[iend_off + 6] == 'N'
+    assert png[iend_off + 7] == 'D'
+    // Standard PNG IEND CRC-32 is 0xAE426082.
+    assert cap_test_read_u32_be(png, iend_off + 8) == 0xAE426082u32
+
+    // Inflate IDAT zlib stream, reverse Sub filter, and verify bit-exact pixel equality.
+    let raw = std.compress.deflate.inflate_zlib(
+        png.view_of()[idat_data_start..idat_data_end],
+        std.compress.deflate.Options.default(),
+    )?
+    let row_bytes: u64 = 23 * 3
+    assert raw.len() == 17 * (row_bytes + 1)
+    let decoded: Vec<u8> = Vec.with_capacity(17 * row_bytes)
+    for y in 0..17u64 {
+        let row_start = y * (row_bytes + 1)
+        assert raw[row_start] == 1u8
+        let prev_r = raw[row_start + 1]
+        let prev_g = raw[row_start + 2]
+        let prev_b = raw[row_start + 3]
+        decoded.push(prev_r)
+        decoded.push(prev_g)
+        decoded.push(prev_b)
+        for x in 1..23u64 {
+            let p = row_start + 1 + x * 3
+            prev_r = cap_test_add_u8_wrap(raw[p], prev_r)
+            prev_g = cap_test_add_u8_wrap(raw[p + 1], prev_g)
+            prev_b = cap_test_add_u8_wrap(raw[p + 2], prev_b)
+            decoded.push(prev_r)
+            decoded.push(prev_g)
+            decoded.push(prev_b)
+        }
+    }
+    assert decoded.len() == img.data.len()
+    for i in 0..img.data.len() {
+        assert decoded[i] == img.data[i]
+    }
+}
+
+test "capture mask_passwords paints padded intersecting rects and leaves outside untouched" {
+    let base = RgbImage.new_filled(40u32, 30u32, 200u8, 100u8, 50u8)
+    let cap_rect = Rect { x: 100, y: 200, w: 40, h: 30 }
+    let secrets: Vec<Rect> = [
+        Rect { x: 110, y: 210, w: 10, h: 6 },  // inside -> padded by 2 to [8..22, 8..18]
+        Rect { x: 500, y: 500, w: 20, h: 10 }, // outside -> ignored
+    ]
+    let masked = mask_passwords(base, secrets, cap_rect, 2)
+
+    // Original must be unmodified.
+    assert base.data[(10 * 40 + 10) * 3] == 200u8
+
+    // Pixel inside padded rect (8, 8) and (21, 17) must be (72, 72, 72).
+    let inside1 = (8 * 40 + 8) * 3
+    assert masked.data[inside1] == 72u8
+    assert masked.data[inside1 + 1] == 72u8
+    assert masked.data[inside1 + 2] == 72u8
+
+    let inside2 = (17 * 40 + 21) * 3
+    assert masked.data[inside2] == 72u8
+    assert masked.data[inside2 + 1] == 72u8
+    assert masked.data[inside2 + 2] == 72u8
+
+    // Pixel just outside padded rect (7, 8) and (22, 17) must keep original color.
+    let out1 = (8 * 40 + 7) * 3
+    assert masked.data[out1] == 200u8
+    assert masked.data[out1 + 1] == 100u8
+    assert masked.data[out1 + 2] == 50u8
+
+    let out2 = (17 * 40 + 22) * 3
+    assert masked.data[out2] == 200u8
+}
+
+test "capture pixel_diff detects tight bbox, threshold, and resize mismatch" {
+    let a = RgbImage.new_filled(20u32, 10u32, 100u8, 100u8, 100u8)
+    let b = RgbImage.new_filled(20u32, 10u32, 100u8, 100u8, 100u8)
+
+    // Sub-threshold delta (10 <= 24) should count as 0 changed.
+    b.data[(2 * 20 + 3) * 3] = 110u8
+    let d0 = pixel_diff(a, b, 24u8)
+    assert !d0.resize_changed
+    assert d0.changed_pixels == 0
+    assert d0.total_pixels == 200
+    assert d0.bbox is .None
+
+    // Above-threshold deltas at (5, 3) and (12, 7).
+    b.data[(3 * 20 + 5) * 3 + 1] = 150u8
+    b.data[(7 * 20 + 12) * 3 + 2] = 40u8
+    let d1 = pixel_diff(a, b, 24u8)
+    assert !d1.resize_changed
+    assert d1.changed_pixels == 2
+    assert d1.total_pixels == 200
+    assert d1.percent > 0.99 && d1.percent < 1.01
+    let .Some(bb) = d1.bbox else {
+        assert false
+        return
+    }
+    assert bb == Rect { x: 5, y: 3, w: 8, h: 5 }
+
+    // Size mismatch sets resize_changed = true.
+    let c = RgbImage.new_filled(10u32, 10u32, 100u8, 100u8, 100u8)
+    let d2 = pixel_diff(a, c, 24u8)
+    assert d2.resize_changed
+    assert d2.bbox is .None
+}
+
+test "capture patch_changed checks local neighborhood with bounds and threshold" {
+    let a = RgbImage.new_filled(50u32, 50u32, 50u8, 50u8, 50u8)
+    let b = RgbImage.new_filled(50u32, 50u32, 50u8, 50u8, 50u8)
+
+    // Far-away change at (45, 45) should NOT trigger patch around (10, 10) radius 5.
+    for x in 40..50u64 {
+        b.data[(45 * 50 + x) * 3] = 250u8
+    }
+    assert !patch_changed(a, b, 10, 10, 5, 24u8, 2)
+
+    // 2 changed pixels inside patch with max_changed = 2 -> false.
+    b.data[(10 * 50 + 10) * 3] = 200u8
+    b.data[(12 * 50 + 11) * 3] = 200u8
+    assert !patch_changed(a, b, 10, 10, 5, 24u8, 2)
+
+    // 3rd changed pixel inside patch -> true (> 2).
+    b.data[(15 * 50 + 15) * 3] = 200u8
+    assert patch_changed(a, b, 10, 10, 5, 24u8, 2)
+
+    // Out-of-bounds center or size mismatch -> true.
+    assert patch_changed(a, a, -1, 10, 5, 24u8, 4)
+    assert patch_changed(a, a, 50, 10, 5, 24u8, 4)
+    let small = RgbImage.new_filled(10u32, 10u32, 50u8, 50u8, 50u8)
+    assert patch_changed(a, small, 5, 5, 2, 24u8, 4)
+}
+
+test "capture downscale preserves small images, aspect ratio, and solid colors" {
+    let small = RgbImage.new_filled(100u32, 60u32, 33u8, 144u8, 222u8)
+    let (same, f1) = downscale(small, 200u32)
+    assert same.width == 100u32 && same.height == 60u32
+    assert f1 == 1.0
+
+    // Landscape 400x200 -> max_edge 100 => 100x50, factor 0.25.
+    let wide = RgbImage.new_filled(400u32, 200u32, 33u8, 144u8, 222u8)
+    let (dw, fw) = downscale(wide, 100u32)
+    assert dw.width == 100u32 && dw.height == 50u32
+    assert fw > 0.249 && fw < 0.251
+    assert dw.data.len() == 100 * 50 * 3
+    // Solid color must remain exact after 2-pass area averaging.
+    assert dw.data[0] == 33u8 && dw.data[1] == 144u8 && dw.data[2] == 222u8
+    let last = dw.data.len() - 3
+    assert dw.data[last] == 33u8 && dw.data[last + 1] == 144u8 && dw.data[last + 2] == 222u8
+
+    // Portrait 120x300 -> max_edge 100 => 40x100.
+    let tall = cap_test_make_gradient(120u32, 300u32)
+    let (dt, _ft) = downscale(tall, 100u32)
+    assert dt.width == 40u32 && dt.height == 100u32
+    assert dt.data.len() == 40 * 100 * 3
+}
+
+test "capture fit_zoom crops, upscales nearest-neighbor, caps at max_edge, and validates bounds" {
+    let img = RgbImage.new_filled(40u32, 30u32, 10u8, 20u8, 30u8)
+    // Paint a distinctive 2x2 marker at (5, 4).
+    img.data[(4 * 40 + 5) * 3] = 250u8
+    img.data[(4 * 40 + 6) * 3 + 1] = 240u8
+    img.data[(5 * 40 + 5) * 3 + 2] = 230u8
+
+    // Explicit scale 3x on 4x3 box -> 12x9.
+    let (z1, s1) = fit_zoom(img, Rect { x: 5, y: 4, w: 4, h: 3 }, .Some(3u32), 100u32)?
+    assert s1 == 3u32
+    assert z1.width == 12u32 && z1.height == 9u32
+    // Top-left 3x3 block must replicate pixel (5, 4) with R=250.
+    assert z1.data[0] == 250u8
+    assert z1.data[(2 * 12 + 2) * 3] == 250u8
+    // Next block at x=3..5, y=0..2 replicates pixel (6, 4) with G=240.
+    assert z1.data[(0 * 12 + 3) * 3 + 1] == 240u8
+    // Block below at x=0..2, y=3..5 replicates pixel (5, 5) with B=230.
+    assert z1.data[(3 * 12 + 0) * 3 + 2] == 230u8
+
+    // Auto scale caps at 6 even when max_edge is huge.
+    let (z2, s2) = fit_zoom(img, Rect { x: 5, y: 4, w: 4, h: 3 }, .None, 1000u32)?
+    assert s2 == 6u32
+    assert z2.width == 24u32 && z2.height == 18u32
+
+    // Requested scale capped by max_edge (4 * 2 = 8 <= 10, 4 * 3 = 12 > 10).
+    let (z3, s3) = fit_zoom(img, Rect { x: 5, y: 4, w: 4, h: 3 }, .Some(5u32), 10u32)?
+    assert s3 == 2u32
+    assert z3.width == 8u32 && z3.height == 6u32
+
+    // Out-of-bounds box fails with BAD_ARGS.
+    let bad = try fit_zoom(img, Rect { x: 35, y: 4, w: 10, h: 3 }, .None, 100u32)
+    assert bad.is_err()
+}
+
+test "capture render_som draws colored borders and crisp 5x7 white digit badges" {
+    let img = RgbImage.new_filled(120u32, 80u32, 240u8, 240u8, 240u8)
+    let marks: Vec<SomMark> = [
+        SomMark {
+            mark: 1u32,
+            ref_id: "r1",
+            role: "button",
+            name: "Save",
+            box_rect: Rect { x: 10, y: 10, w: 40, h: 24 },
+        },
+        SomMark {
+            mark: 12u32,
+            ref_id: "r2",
+            role: "edit",
+            name: "Query",
+            box_rect: Rect { x: 60, y: 40, w: 50, h: 30 },
+        },
+    ]
+    let rendered = render_som(img, marks)
+    assert rendered.width == 120u32 && rendered.height == 80u32
+
+    // Original image untouched.
+    assert img.data[(10 * 120 + 10) * 3] == 240u8
+
+    // Mark 1 (palette 0 = red 255,59,48): bottom border of box at (25, 33) must be red.
+    let border_px = (33 * 120 + 25) * 3
+    assert rendered.data[border_px] == 255u8
+    assert rendered.data[border_px + 1] == 59u8
+    assert rendered.data[border_px + 2] == 48u8
+
+    // Mark 1 badge interior has dark background (20,20,24) and crisp white (255,255,255) glyph pixels.
+    let bg_px = (11 * 120 + 11) * 3
+    assert rendered.data[bg_px] == 20u8
+    assert rendered.data[bg_px + 1] == 20u8
+    assert rendered.data[bg_px + 2] == 24u8
+
+    // Digit '1' has center column pixel lit at row 0, col 2 -> (x = 10 + 3 + 2 = 15, y = 10 + 2 + 0 = 12).
+    let digit_px = (12 * 120 + 15) * 3
+    assert rendered.data[digit_px] == 255u8
+    assert rendered.data[digit_px + 1] == 255u8
+    assert rendered.data[digit_px + 2] == 255u8
+
+    // Mark 12 (palette 1 = blue 0,122,255): right border at (109, 55) must be blue.
+    let border2_px = (55 * 120 + 109) * 3
+    assert rendered.data[border2_px] == 0u8
+    assert rendered.data[border2_px + 1] == 122u8
+    assert rendered.data[border2_px + 2] == 255u8
+}
+
+test "capture render_som clamps badges near edges and handles all digits 0-9" {
+    let img = RgbImage.new_filled(100u32, 30u32, 10u8, 10u8, 10u8)
+    let marks: Vec<SomMark> = [
+        SomMark {
+            mark: 1023456789u32,
+            ref_id: "r_all",
+            role: "button",
+            name: "AllDigits",
+            box_rect: Rect { x: 85, y: 22, w: 15, h: 8 },
+        },
+        SomMark {
+            mark: 0u32,
+            ref_id: "r_empty",
+            role: "button",
+            name: "Empty",
+            box_rect: Rect { x: 0, y: 0, w: 0, h: 0 },
+        },
+    ]
+    let rendered = render_som(img, marks)
+    assert rendered.width == 100u32 && rendered.height == 30u32
+    // Verify at least one crisp white glyph pixel was drawn in the clamped badge area.
+    let white_count: u64 = 0
+    for i in 0..3000u64 {
+        let off = i * 3
+        if rendered.data[off] == 255u8 && rendered.data[off + 1] == 255u8 && rendered.data[off + 2] == 255u8 {
+            white_count += 1
+        }
+    }
+    assert white_count > 50
+}
+
+test "capture encode_png handles 1x1 and wrapping Sub filter deltas" {
+    // 1x1 pixel PNG
+    let one = RgbImage.new_filled(1u32, 1u32, 12u8, 34u8, 56u8)
+    let png1 = encode_png(one)
+    assert cap_test_read_u32_be(png1, 16) == 1u32
+    assert cap_test_read_u32_be(png1, 20) == 1u32
+    let idat1_len = cap_test_read_u32_be(png1, 33).to_u64()
+    let raw1 = std.compress.deflate.inflate_zlib(
+        png1.view_of()[41..41 + idat1_len],
+        std.compress.deflate.Options.default(),
+    )?
+    assert raw1.len() == 4
+    assert raw1[0] == 1u8 && raw1[1] == 12u8 && raw1[2] == 34u8 && raw1[3] == 56u8
+
+    // 2x1 high-contrast pixel pair where second pixel < first pixel (wrapping subtraction).
+    let wrap_img = RgbImage {
+        width: 2u32,
+        height: 1u32,
+        data: [250u8, 10u8, 200u8, 5u8, 250u8, 0u8],
+    }
+    let png2 = encode_png(wrap_img)
+    let idat2_len = cap_test_read_u32_be(png2, 33).to_u64()
+    let raw2 = std.compress.deflate.inflate_zlib(
+        png2.view_of()[41..41 + idat2_len],
+        std.compress.deflate.Options.default(),
+    )?
+    assert raw2.len() == 7
+    assert raw2[0] == 1u8
+    // Unfilter pixel 1: (raw[4] + 250) mod 256 == 5, etc.
+    assert cap_test_add_u8_wrap(raw2[4], raw2[1]) == 5u8
+    assert cap_test_add_u8_wrap(raw2[5], raw2[2]) == 250u8
+    assert cap_test_add_u8_wrap(raw2[6], raw2[3]) == 0u8
+}
+
+test "capture mask_passwords handles edge clipping and scaled capture_rect" {
+    // 20x10 image mapped from 10x5 logical capture_rect (2x scale).
+    let base = RgbImage.new_filled(20u32, 10u32, 10u8, 20u8, 30u8)
+    let cap_rect = Rect { x: 0, y: 0, w: 10, h: 5 }
+    // Secret at x=-2..3, y=1..3 clipped to [0..3, 1..3] (pad 0) -> pixels [0..6, 2..6].
+    let masked = mask_passwords(base, [Rect { x: -2, y: 1, w: 5, h: 2 }], cap_rect, 0)
+    assert masked.data[(2 * 20 + 0) * 3] == 72u8
+    assert masked.data[(5 * 20 + 5) * 3] == 72u8
+    assert masked.data[(2 * 20 + 6) * 3] == 10u8
+    assert masked.data[(1 * 20 + 0) * 3] == 10u8
+}
+
+test "capture fit_zoom edge cases and validation errors" {
+    let img = cap_test_make_gradient(60u32, 40u32)
+    // Crop larger than max_edge downscales to fit max_edge with returned scale 1.
+    let (z_big, s_big) = fit_zoom(img, Rect { x: 0, y: 0, w: 60, h: 40 }, .None, 30u32)?
+    assert s_big == 1u32
+    assert z_big.width == 30u32 && z_big.height == 20u32
+
+    // Invalid scale 0, max_edge 0, negative coords, empty box all fail.
+    assert (try fit_zoom(img, Rect { x: 0, y: 0, w: 10, h: 10 }, .Some(0u32), 100u32)).is_err()
+    assert (try fit_zoom(img, Rect { x: 0, y: 0, w: 10, h: 10 }, .None, 0u32)).is_err()
+    assert (try fit_zoom(img, Rect { x: -1, y: 0, w: 10, h: 10 }, .None, 100u32)).is_err()
+    assert (try fit_zoom(img, Rect { x: 0, y: 0, w: 0, h: 10 }, .None, 100u32)).is_err()
+}
+
+test "capture capture_window rejects invalid hwnd cleanly" {
+    provide { std.Unsafe, WinUser, WinGdi, WinKernel } {
+        let res = try capture_window(0u64)
+        match res {
+            .Ok(_) => assert false
+            .Err(err) => assert err.code == "CAPTURE_FAILED"
+        }
+    }
+}

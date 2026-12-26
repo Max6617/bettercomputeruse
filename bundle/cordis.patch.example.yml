@@ -1,20 +1,16 @@
-# Portable template. Run `uv run python tools/configure_bundle.py` from the
-# repository root to write the gitignored bundle/cordis.patch.yml with this
-# checkout's absolute path substituted for __REPO_ROOT__.
+# Portable template (Blood 2.0 native MCP server).
+# Run `python tools/configure_bundle.py` from the repository root to write the
+# gitignored bundle/cordis.patch.yml with this checkout's absolute path
+# substituted for __REPO_ROOT__.
 - insert:
     - id: mcp-bettercomputeruse
       name: '@deepseek-ai/dsh-mcp-client'
       config:
         serverName: bettercomputeruse
         transport: stdio
-        command: '__REPO_ROOT__/.venv/Scripts/python.exe'
-        args:
-          - '-m'
-          - 'bettercomputeruse.server'
+        command: '__REPO_ROOT__/bcu.exe'
+        args: []
         cwd: '__REPO_ROOT__'
-        env:
-          PYTHONUTF8: '1'
-          PYTHONUNBUFFERED: '1'
-        startupTimeoutMs: 15000
+        startupTimeoutMs: 5000
         toolCallTimeoutMs: 45000
         failOnStartupError: true

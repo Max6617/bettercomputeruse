@@ -1,0 +1,695 @@
+{
+  "harness": "tools/test_blood_mcp_parity.py",
+  "run_id": "f2e06196",
+  "captured_at": "2026-12-26T02:06:41+0100",
+  "mode": "both",
+  "host": {
+    "python": "3.13.15",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "cpu_count": 16
+  },
+  "servers": {
+    "blood": {
+      "command": "C:\\Users\\besen\\bettercomputerusage\\bcu.exe",
+      "args": [],
+      "exists": true
+    },
+    "python": {
+      "command": "C:\\Users\\besen\\bettercomputerusage\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-m",
+        "bettercomputeruse.server"
+      ]
+    }
+  },
+  "fatal_errors": {
+    "blood": null,
+    "python": null
+  },
+  "summary": {
+    "shared_parity": {
+      "total": 14,
+      "blood": {
+        "total": 14,
+        "passed": 14,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "mistakes": 0,
+        "pass_rate_pct": 100.0
+      },
+      "python": {
+        "total": 14,
+        "passed": 14,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "mistakes": 0,
+        "pass_rate_pct": 100.0
+      },
+      "parity_mismatches": []
+    },
+    "blood_exclusive": {
+      "total": 9,
+      "blood": {
+        "total": 9,
+        "passed": 9,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "mistakes": 0,
+        "pass_rate_pct": 100.0
+      }
+    },
+    "overall": {
+      "blood": {
+        "total": 23,
+        "passed": 23,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "mistakes": 0,
+        "pass_rate_pct": 100.0
+      },
+      "python": {
+        "total": 14,
+        "passed": 14,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "mistakes": 0,
+        "pass_rate_pct": 100.0
+      }
+    }
+  },
+  "shared_parity_results": {
+    "blood": [
+      {
+        "id": "mcp_initialize_and_list",
+        "suite": "shared_parity",
+        "backend": "blood",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 36.0,
+        "metrics": {
+          "server_name": "bettercomputeruse",
+          "server_version": "2.0.0-blood",
+          "protocol_version": "2025-11-25",
+          "tools": [
+            "targets",
+            "look",
+            "act",
+            "batch",
+            "clipboard",
+            "launch",
+            "shell"
+          ],
+          "tool_count": 7
+        },
+        "detail": "server=bettercomputeruse v=2.0.0-blood tools=7"
+      },
+      {
+        "id": "targets_finds_fixture",
+        "suite": "shared_parity",
+        "backend": "blood",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 1.3,
+        "metrics": {
+          "elapsed_ms": 1.21,
+          "payload_bytes": 772
+        },
+        "detail": "token=t2 process=python.exe bounds=[120, 100, 660, 520]"
+      },
+      {
+        "id": "look_nodes_and_password_omission",
+        "suite": "shared_parity",
+        "backend": "blood",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 60.55,
+        "metrics": {
+          "elapsed_ms": 60.44,
+          "payload_bytes": 1624,
+          "node_count": 11
+        },
+        "detail": "nodes=11 bytes=1624 password_omitted=True"
+      },
+      {
+        "id": "look_image_password_masking",
+        "suite": "shared_parity",
+        "backend": "blood",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 47.67,
+        "metrics": {
+          "elapsed_ms": 44.95,
+          "payload_bytes": 1873,
+          "image_bytes": 13504,
+          "image_size": [
+            660,
+            520
+          ]
+        },
+        "detail": "png=660x520 (13504B) masked_px=36/36"
+      },
+      {
+        "id": "act_set_and_readback_confirmed",
+        "suite": "shared_parity",
+        "backend": "blood",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 365.96,
+        "metrics": {
+          "elapsed_ms": 365.6,
+          "payload_bytes": 715,
+          "verdict": "confirmed",
+          "probes": 5
+        },
+        "detail": "verdict=confirmed via=ValuePattern win32_match=True"
+      },
+      {
+        "id": "act_set_already_idempotent",
+        "suite": "shared_parity",
+        "backend": "blood",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 26.81,
+        "metrics": {
+          "elapsed_ms": 26.67
+        },
+        "detail": "verdict=already probes=0"
+      },
+      {
+        "id": "act_set_password_refused",
+        "suite": "shared_parity",
+        "backend": "blood",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 21.55,
+        "metrics": {
+          "elapsed_ms": 21.48
+        },
+        "detail": "isError=True code=PASSWORD_FIELD"
+      },
+      {
+        "id": "act_press_invoke_confirmed",
+        "suite": "shared_parity",
+        "backend": "blood",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 353.26,
+        "metrics": {
+          "elapsed_ms": 352.99
+        },
+        "detail": "verdict=confirmed via=InvokePattern win32='Saved'"
+      },
+      {
+        "id": "act_press_toggle_checkbox",
+        "suite": "shared_parity",
+        "backend": "blood",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 671.97,
+        "metrics": {},
+        "detail": "toggled checked:true -> checked:false confirmed"
+      },
+      {
+        "id": "act_press_appears_already_still_dispatches",
+        "suite": "shared_parity",
+        "backend": "blood",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 356.95,
+        "metrics": {
+          "elapsed_ms": 356.7
+        },
+        "detail": "verdict=confirmed via=InvokePattern probes=5"
+      },
+      {
+        "id": "act_noop_watchdog_loop_blocked",
+        "suite": "shared_parity",
+        "backend": "blood",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 1318.72,
+        "metrics": {},
+        "detail": "s1=1 s2=2 s3=LOOP_BLOCKED"
+      },
+      {
+        "id": "act_forbidden_chords_rejected",
+        "suite": "shared_parity",
+        "backend": "blood",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 2.73,
+        "metrics": {},
+        "detail": "rejected=4/4 chords before activation"
+      },
+      {
+        "id": "act_stale_ref_returns_fresh",
+        "suite": "shared_parity",
+        "backend": "blood",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 21.95,
+        "metrics": {
+          "elapsed_ms": 21.87
+        },
+        "detail": "code=REF_STALE fresh_nodes=11"
+      },
+      {
+        "id": "look_zoom_and_click_tk",
+        "suite": "shared_parity",
+        "backend": "blood",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 2495.3,
+        "metrics": {
+          "base_image_size": [
+            520,
+            320
+          ],
+          "zoom_image_size": [
+            240,
+            160
+          ]
+        },
+        "detail": "base=520x320 zoom=240x160 pixel_ok=True"
+      }
+    ],
+    "python": [
+      {
+        "id": "mcp_initialize_and_list",
+        "suite": "shared_parity",
+        "backend": "python",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 988.43,
+        "metrics": {
+          "server_name": "bettercomputeruse",
+          "server_version": "1.0.0",
+          "protocol_version": "2025-11-25",
+          "tools": [
+            "targets",
+            "look",
+            "act"
+          ],
+          "tool_count": 3
+        },
+        "detail": "server=bettercomputeruse v=1.0.0 tools=3"
+      },
+      {
+        "id": "targets_finds_fixture",
+        "suite": "shared_parity",
+        "backend": "python",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 14.98,
+        "metrics": {
+          "elapsed_ms": 14.88,
+          "payload_bytes": 773
+        },
+        "detail": "token=t3 process=python.exe bounds=[120, 100, 660, 520]"
+      },
+      {
+        "id": "look_nodes_and_password_omission",
+        "suite": "shared_parity",
+        "backend": "python",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 97.28,
+        "metrics": {
+          "elapsed_ms": 97.18,
+          "payload_bytes": 1625,
+          "node_count": 11
+        },
+        "detail": "nodes=11 bytes=1625 password_omitted=True"
+      },
+      {
+        "id": "look_image_password_masking",
+        "suite": "shared_parity",
+        "backend": "python",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 60.81,
+        "metrics": {
+          "elapsed_ms": 52.1,
+          "payload_bytes": 1874,
+          "image_bytes": 10011,
+          "image_size": [
+            660,
+            520
+          ]
+        },
+        "detail": "png=660x520 (10011B) masked_px=36/36"
+      },
+      {
+        "id": "act_set_and_readback_confirmed",
+        "suite": "shared_parity",
+        "backend": "python",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 493.55,
+        "metrics": {
+          "elapsed_ms": 493.21,
+          "payload_bytes": 789,
+          "verdict": "confirmed",
+          "probes": 4
+        },
+        "detail": "verdict=confirmed via=ValuePattern win32_match=True"
+      },
+      {
+        "id": "act_set_already_idempotent",
+        "suite": "shared_parity",
+        "backend": "python",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 39.24,
+        "metrics": {
+          "elapsed_ms": 39.06
+        },
+        "detail": "verdict=already probes=0"
+      },
+      {
+        "id": "act_set_password_refused",
+        "suite": "shared_parity",
+        "backend": "python",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 42.35,
+        "metrics": {
+          "elapsed_ms": 42.25
+        },
+        "detail": "isError=True code=PASSWORD_FIELD"
+      },
+      {
+        "id": "act_press_invoke_confirmed",
+        "suite": "shared_parity",
+        "backend": "python",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 437.77,
+        "metrics": {
+          "elapsed_ms": 437.32
+        },
+        "detail": "verdict=confirmed via=InvokePattern win32='Saved'"
+      },
+      {
+        "id": "act_press_toggle_checkbox",
+        "suite": "shared_parity",
+        "backend": "python",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 880.0,
+        "metrics": {},
+        "detail": "toggled checked:true -> checked:false confirmed"
+      },
+      {
+        "id": "act_press_appears_already_still_dispatches",
+        "suite": "shared_parity",
+        "backend": "python",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 441.38,
+        "metrics": {
+          "elapsed_ms": 441.21
+        },
+        "detail": "verdict=confirmed via=InvokePattern probes=4"
+      },
+      {
+        "id": "act_noop_watchdog_loop_blocked",
+        "suite": "shared_parity",
+        "backend": "python",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 1550.88,
+        "metrics": {},
+        "detail": "s1=1 s2=2 s3=LOOP_BLOCKED"
+      },
+      {
+        "id": "act_forbidden_chords_rejected",
+        "suite": "shared_parity",
+        "backend": "python",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 9.24,
+        "metrics": {},
+        "detail": "rejected=4/4 chords before activation"
+      },
+      {
+        "id": "act_stale_ref_returns_fresh",
+        "suite": "shared_parity",
+        "backend": "python",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 43.25,
+        "metrics": {
+          "elapsed_ms": 43.15
+        },
+        "detail": "code=REF_STALE fresh_nodes=11"
+      },
+      {
+        "id": "look_zoom_and_click_tk",
+        "suite": "shared_parity",
+        "backend": "python",
+        "status": "PASS",
+        "passed": true,
+        "mistakes": [],
+        "elapsed_ms": 3026.74,
+        "metrics": {
+          "base_image_size": [
+            520,
+            320
+          ],
+          "zoom_image_size": [
+            240,
+            160
+          ]
+        },
+        "detail": "base=520x320 zoom=240x160 pixel_ok=True"
+      }
+    ]
+  },
+  "blood_exclusive_results": [
+    {
+      "id": "look_filter_actionable",
+      "suite": "blood_exclusive",
+      "backend": "blood",
+      "status": "PASS",
+      "passed": true,
+      "mistakes": [],
+      "elapsed_ms": 43.63,
+      "metrics": {
+        "full_bytes": 1632,
+        "filtered_bytes": 817,
+        "full_nodes": 11,
+        "filtered_nodes": 4,
+        "byte_reduction_pct": 49.9
+      },
+      "detail": "nodes=4/11 bytes=817/1632 (-49.9%)"
+    },
+    {
+      "id": "look_diff_only",
+      "suite": "blood_exclusive",
+      "backend": "blood",
+      "status": "PASS",
+      "passed": true,
+      "mistakes": [],
+      "elapsed_ms": 66.02,
+      "metrics": {
+        "delta_changed_count": 2,
+        "delta_added_count": 0,
+        "delta_removed_count": 0,
+        "full_bytes": 1632,
+        "diff_empty_bytes": 410,
+        "diff_changed_bytes": 473
+      },
+      "detail": "full=1632B empty=410B changed=473B"
+    },
+    {
+      "id": "look_som_overlay",
+      "suite": "blood_exclusive",
+      "backend": "blood",
+      "status": "PASS",
+      "passed": true,
+      "mistakes": [],
+      "elapsed_ms": 70.22,
+      "metrics": {
+        "som_mark_count": 7
+      },
+      "detail": "som_marks=7 png_bytes=15792"
+    },
+    {
+      "id": "act_wait_for_delayed",
+      "suite": "blood_exclusive",
+      "backend": "blood",
+      "status": "PASS",
+      "passed": true,
+      "mistakes": [],
+      "elapsed_ms": 1116.42,
+      "metrics": {
+        "elapsed_ms": 562.97
+      },
+      "detail": "verdict=confirmed elapsed_ms=540 win32='Saved after delay'"
+    },
+    {
+      "id": "act_window_move_resize",
+      "suite": "blood_exclusive",
+      "backend": "blood",
+      "status": "PASS",
+      "passed": true,
+      "mistakes": [],
+      "elapsed_ms": 649.01,
+      "metrics": {
+        "before_bounds": [
+          120,
+          100,
+          660,
+          520
+        ],
+        "after_move_bounds": [
+          160,
+          140,
+          660,
+          520
+        ],
+        "after_resize_bounds": [
+          160,
+          140,
+          700,
+          540
+        ]
+      },
+      "detail": "[120, 100, 660, 520] -> move [160, 140, 660, 520] -> resize [160, 140, 700, 540]"
+    },
+    {
+      "id": "batch_multi_step_form",
+      "suite": "blood_exclusive",
+      "backend": "blood",
+      "status": "PASS",
+      "passed": true,
+      "mistakes": [],
+      "elapsed_ms": 1360.96,
+      "metrics": {
+        "elapsed_ms": 996.04,
+        "payload_bytes": 825
+      },
+      "detail": "3 steps in 1 round-trip (996.0ms, 825B)"
+    },
+    {
+      "id": "clipboard_roundtrip",
+      "suite": "blood_exclusive",
+      "backend": "blood",
+      "status": "PASS",
+      "passed": true,
+      "mistakes": [],
+      "elapsed_ms": 3.08,
+      "metrics": {},
+      "detail": "roundtrip match=True (restored original clipboard)"
+    },
+    {
+      "id": "shell_bounded_exec",
+      "suite": "blood_exclusive",
+      "backend": "blood",
+      "status": "PASS",
+      "passed": true,
+      "mistakes": [],
+      "elapsed_ms": 43.34,
+      "metrics": {
+        "elapsed_ms": 43.28
+      },
+      "detail": "exit=0 stdout='blood-shell-ok'"
+    },
+    {
+      "id": "launch_and_register",
+      "suite": "blood_exclusive",
+      "backend": "blood",
+      "status": "PASS",
+      "passed": true,
+      "mistakes": [],
+      "elapsed_ms": 429.06,
+      "metrics": {
+        "elapsed_ms": 318.83
+      },
+      "detail": "pid=30424 target=t6"
+    }
+  ],
+  "cleanup": [
+    {
+      "fixture": "tk_canvas.py",
+      "title": "BCU Parity Tk python f2e06196",
+      "pid": 15616,
+      "job_object_attached": true,
+      "cleanup": "terminate",
+      "exit_code": 1,
+      "alive_after_stop": false,
+      "job_closed": true,
+      "window_owner_pid": 14972,
+      "window_owner_alive_after_stop": false
+    },
+    {
+      "fixture": "win32_window.py",
+      "title": "BCU Parity Win32 python f2e06196",
+      "pid": 2652,
+      "job_object_attached": true,
+      "cleanup": "WM_CLOSE",
+      "exit_code": 0,
+      "alive_after_stop": false,
+      "job_closed": true,
+      "window_owner_pid": 1804,
+      "window_owner_alive_after_stop": false
+    },
+    {
+      "fixture": "tk_canvas.py",
+      "title": "BCU Parity Tk blood f2e06196",
+      "pid": 27276,
+      "job_object_attached": true,
+      "cleanup": "terminate",
+      "exit_code": 1,
+      "alive_after_stop": false,
+      "job_closed": true,
+      "window_owner_pid": 11124,
+      "window_owner_alive_after_stop": false
+    },
+    {
+      "fixture": "win32_window.py",
+      "title": "BCU Parity Win32 blood f2e06196",
+      "pid": 4428,
+      "job_object_attached": true,
+      "cleanup": "WM_CLOSE",
+      "exit_code": 0,
+      "alive_after_stop": false,
+      "job_closed": true,
+      "window_owner_pid": 5640,
+      "window_owner_alive_after_stop": false
+    }
+  ]
+}
